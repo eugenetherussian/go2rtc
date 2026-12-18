@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
@@ -27,20 +28,37 @@ type Producer struct {
 	// until the next full picture. So the camera is asked for one at once.
 	broken int       // pictures lost so far
 	asked  time.Time // when a full picture was last asked for
+
+	bitrate atomic.Int32 // what the camera was last asked for
 }
 
 // askAgain is the shortest time between two requests for a full picture.
 const askAgain = 1500 * time.Millisecond
 
-// recover asks for a full picture if one was lost since the last check.
+// recover asks for a full picture if one was lost since the last check. While
+// the link loses many packets it also asks for a lower bitrate, and for a
+// higher one again once the link is clean.
 func (p *Producer) recover(keyframe bool) {
-	broken := p.client.conn.Stats().Broken
-	lost := broken > p.broken
-	p.broken = broken
-	if lost && !keyframe && time.Since(p.asked) >= askAgain {
-		p.asked = time.Now()
+	stats := p.client.conn.Stats()
+	now := time.Now()
+	lost := stats.Broken > p.broken
+	p.broken = stats.Broken
+	if p.quality != FrameSize360P && p.client.adapt.check(now, stats) {
+		p.asked = now
+		p.client.AskResolution(p.quality) // also starts over with a full picture
+		_, bitrate := p.client.resolution(p.quality)
+		p.bitrate.Store(int32(bitrate))
+		return
+	}
+	if lost && !keyframe && now.Sub(p.asked) >= askAgain {
+		p.asked = now
 		p.client.AskResolution(p.quality)
 	}
+}
+
+// Bitrate is what the camera was last asked for.
+func (p *Producer) Bitrate() int {
+	return int(p.bitrate.Load())
 }
 
 // Resending tells whether the camera resends lost media packets.
@@ -107,6 +125,8 @@ func NewProducer(rawURL string) (*Producer, error) {
 		held:    held,
 		broken:  client.conn.Stats().Broken, // lost while probing: already asked for
 	}
+	_, bitrate := client.resolution(quality)
+	prod.bitrate.Store(int32(bitrate))
 
 	return prod, nil
 }

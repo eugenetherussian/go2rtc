@@ -1,0 +1,82 @@
+package wyze
+
+import (
+	"testing"
+	"time"
+
+	"github.com/AlexxIT/go2rtc/pkg/tutk"
+)
+
+func TestAdapterStartsBelowTheTop(t *testing.T) {
+	var a adapter
+	if a.bitrate() != 180 {
+		t.Fatalf("bitrate %d, want 180", a.bitrate())
+	}
+	c := &Client{}
+	if _, bitrate := c.resolution(0); bitrate != 180 {
+		t.Fatalf("HD bitrate %d, want 180", bitrate)
+	}
+	if _, bitrate := c.resolution(FrameSize360P); bitrate != BitrateSD {
+		t.Fatalf("SD bitrate %d, want %d", bitrate, BitrateSD)
+	}
+}
+
+func TestAdapterStepsDownAndUp(t *testing.T) {
+	var a adapter
+	now := time.Unix(0, 0)
+	s := tutk.Stats{}
+	step := func(packets, resent, broken int) bool {
+		now = now.Add(adaptWindow)
+		s.Packets += packets
+		s.Resent += resent
+		s.Broken += broken
+		return a.check(now, s)
+	}
+
+	a.check(now, s) // starts the first window
+
+	// A little loss keeps the bitrate.
+	if step(1000, 50, 0) {
+		t.Fatal("5% resent lowered the bitrate")
+	}
+	// Heavy loss lowers it, one step per window, down to the lowest.
+	if !step(1000, 200, 0) || a.bitrate() != 120 {
+		t.Fatalf("20%% resent: bitrate %d, want 120", a.bitrate())
+	}
+	if !step(1000, 0, 1) || a.bitrate() != 60 {
+		t.Fatalf("a broken picture: bitrate %d, want 60", a.bitrate())
+	}
+	if step(1000, 500, 1) || a.bitrate() != 60 {
+		t.Fatalf("went below the lowest: bitrate %d", a.bitrate())
+	}
+
+	// A clean link raises it again, but only after a while.
+	for i := 0; i < int(adaptRaise/adaptWindow)-1; i++ {
+		if step(1000, 10, 0) {
+			t.Fatalf("raised after %d clean windows", i+1)
+		}
+	}
+	if !step(1000, 10, 0) || a.bitrate() != 120 {
+		t.Fatalf("after a clean while: bitrate %d, want 120", a.bitrate())
+	}
+
+	// Loss during the clean while starts the wait over.
+	for i := 0; i < int(adaptRaise/adaptWindow)-1; i++ {
+		step(1000, 0, 0)
+	}
+	if !step(1000, 300, 0) || a.bitrate() != 60 {
+		t.Fatalf("heavy loss: bitrate %d, want 60", a.bitrate())
+	}
+}
+
+func TestAdapterWaitsForAWholeWindow(t *testing.T) {
+	var a adapter
+	now := time.Unix(0, 0)
+	a.check(now, tutk.Stats{})
+	if a.check(now.Add(adaptWindow/2), tutk.Stats{Packets: 100, Broken: 5}) {
+		t.Fatal("changed before the window ended")
+	}
+	if !a.check(now.Add(adaptWindow), tutk.Stats{Packets: 100, Broken: 5}) {
+		t.Fatal("kept the bitrate after a window with broken pictures")
+	}
+}

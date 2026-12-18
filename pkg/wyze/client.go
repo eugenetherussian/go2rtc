@@ -68,6 +68,9 @@ type Client struct {
 	// packet loses a whole keyframe. Cameras that can't, ignore it.
 	resend bool
 
+	// adapt picks the HD bitrate from how many packets the link loses.
+	adapt adapter
+
 	authKey string
 	verbose bool
 
@@ -206,20 +209,20 @@ func (c *Client) AskResolution(quality byte) {
 func (c *Client) resolution(quality byte) (frameSize uint8, bitrate uint16) {
 	switch quality {
 	case 0: // Auto/HD - use model's best
-		return c.hdFrameSize(), BitrateMax
+		return c.hdFrameSize(), c.adapt.bitrate()
 	case FrameSize360P: // 1 = SD/360P
 		return FrameSize360P, BitrateSD
 	case FrameSize720P: // 2 = 720P
-		return FrameSize720P, BitrateMax
+		return FrameSize720P, c.adapt.bitrate()
 	case FrameSize2K: // 3 = 2K
 		if c.is2K() {
-			return FrameSize2K, BitrateMax
+			return FrameSize2K, c.adapt.bitrate()
 		}
-		return c.hdFrameSize(), BitrateMax
+		return c.hdFrameSize(), c.adapt.bitrate()
 	case FrameSizeFloodlight: // 4 = Floodlight
-		return c.hdFrameSize(), BitrateMax
+		return c.hdFrameSize(), c.adapt.bitrate()
 	}
-	return quality, BitrateMax
+	return quality, c.adapt.bitrate()
 }
 
 func (c *Client) resolutionCmd(frameSize uint8, bitrate uint16) ([]byte, uint16) {
