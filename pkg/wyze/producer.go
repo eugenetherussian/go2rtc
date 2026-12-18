@@ -1,6 +1,7 @@
 package wyze
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -19,6 +20,24 @@ type Producer struct {
 	core.Connection
 	client *Client
 	model  string
+	held   []*tutk.Packet // read by probe: a full picture and what follows it
+}
+
+// Stats counts what arrived since the connection began.
+func (p *Producer) Stats() tutk.Stats {
+	return p.client.conn.Stats()
+}
+
+// next returns what probe read first. The next full picture can be many seconds
+// away, or get lost.
+func (p *Producer) next() (*tutk.Packet, error) {
+	if len(p.held) > 0 {
+		pkt := p.held[0]
+		p.held = p.held[1:]
+		return pkt, nil
+	}
+	_ = p.client.SetDeadline(time.Now().Add(core.ConnDeadline))
+	return p.client.ReadPacket()
 }
 
 func NewProducer(rawURL string) (*Producer, error) {
@@ -41,7 +60,7 @@ func NewProducer(rawURL string) (*Producer, error) {
 		quality = core.ParseByte(s)
 	}
 
-	medias, err := probe(client, quality)
+	medias, held, err := probe(client, quality)
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -59,6 +78,7 @@ func NewProducer(rawURL string) (*Producer, error) {
 		},
 		client: client,
 		model:  query.Get("model"),
+		held:   held,
 	}
 
 	return prod, nil
@@ -70,8 +90,7 @@ func (p *Producer) Start() error {
 			fmt.Fprintln(os.Stderr, "[Wyze] Reading packet...")
 		}
 
-		_ = p.client.SetDeadline(time.Now().Add(core.ConnDeadline))
-		pkt, err := p.client.ReadPacket()
+		pkt, err := p.next()
 		if err != nil {
 			return err
 		}
@@ -163,12 +182,20 @@ func (p *Producer) Start() error {
 	}
 }
 
-func probe(client *Client, quality byte) ([]*core.Media, error) {
+func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) {
 	client.SetResolution(quality)
-	client.SetDeadline(time.Now().Add(core.ProbeTimeout))
 
 	var vcodec, acodec *core.Codec
 	var tutkAudioCodec byte
+	var held []*tutk.Packet
+	var videoPackets int
+	deadline := time.Now().Add(core.ProbeTimeout)
+	// A video can only start with a full picture. The camera sends one right
+	// after it's told the quality, and then rarely: if that one is lost, ask
+	// again, which makes it send a new one.
+	asked := time.Now()
+	const askAgain = 1500 * time.Millisecond
+	_ = client.SetDeadline(deadline)
 
 	for {
 		if client.verbose {
@@ -177,11 +204,30 @@ func probe(client *Client, quality byte) ([]*core.Media, error) {
 
 		pkt, err := client.ReadPacket()
 		if err != nil {
-			return nil, fmt.Errorf("wyze: probe: %w", err)
+			if vcodec != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+				break // the sound didn't come in time: go on without it
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				// Say what came, to tell a silent camera from damaged video.
+				if videoPackets == 0 {
+					return nil, nil, fmt.Errorf("wyze: probe: no video in %s", core.ProbeTimeout)
+				}
+				return nil, nil, fmt.Errorf("wyze: probe: no full picture in %s, %d other pictures came", core.ProbeTimeout, videoPackets)
+			}
+			return nil, nil, fmt.Errorf("wyze: probe: %w", err)
 		}
 		if pkt == nil || len(pkt.Payload) < 5 {
 			continue
 		}
+		switch pkt.Codec {
+		case tutk.CodecH264, tutk.CodecH265, tutk.CodecMJPEG:
+			videoPackets++
+			if vcodec == nil && time.Since(asked) >= askAgain {
+				asked = time.Now()
+				client.AskResolution(quality)
+			}
+		}
+		hadVideo := vcodec != nil
 
 		switch pkt.Codec {
 		case tutk.CodecH264:
@@ -235,8 +281,19 @@ func probe(client *Client, quality byte) ([]*core.Media, error) {
 			}
 		}
 
+		if vcodec != nil {
+			held = append(held, pkt)
+		}
+
 		if vcodec != nil && (acodec != nil || !client.SupportsAudio()) {
 			break
+		}
+		// Sound usually comes with the first picture. A camera whose sound
+		// is late or off must not fail for that, so it gets one more second.
+		if vcodec != nil && !hadVideo {
+			if d := time.Now().Add(time.Second); d.Before(deadline) {
+				_ = client.SetDeadline(d)
+			}
 		}
 	}
 
@@ -274,5 +331,5 @@ func probe(client *Client, quality byte) ([]*core.Media, error) {
 		}
 	}
 
-	return medias, nil
+	return medias, held, nil
 }

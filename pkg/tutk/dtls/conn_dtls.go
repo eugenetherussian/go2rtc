@@ -119,6 +119,8 @@ type DTLSConn struct {
 	rxSeqEnd   uint16
 	rxSeqInit  bool
 	cmdAck     func()
+
+	overflow atomic.Int64 // packets dropped because clientBuf was full
 }
 
 func DialDTLS(host string, port int, uid, authKey, enr string, verbose bool) (*DTLSConn, error) {
@@ -155,7 +157,7 @@ func DialDTLS(host string, port int, uid, authKey, enr string, verbose bool) (*D
 		return nil, err
 	}
 
-	c.clientBuf = make(chan []byte, 64)
+	c.clientBuf = make(chan []byte, 1024) // a large frame comes as a burst of packets
 	c.serverBuf = make(chan []byte, 64)
 	c.rawCmd = make(chan []byte, 16)
 	c.frames = tutk.NewFrameHandler(c.verbose)
@@ -198,8 +200,13 @@ func (c *DTLSConn) AVClientStart(timeout time.Duration) error {
 	// Wait for response
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	again := time.NewTicker(time.Second) // either side's packet can get lost
+	defer again.Stop()
 	for {
 		select {
+		case <-again.C:
+			_, _ = conn.Write(pkt1)
+			_, _ = conn.Write(pkt2)
 		case data, ok := <-c.rawCmd:
 			if !ok {
 				return io.EOF
@@ -447,21 +454,25 @@ func (c *DTLSConn) WriteAndWait(req []byte, ok func(res []byte) bool) ([]byte, e
 
 func (c *DTLSConn) WriteAndWaitIOCtrl(payload []byte, match func([]byte) bool, timeout time.Duration) ([]byte, error) {
 	frame := c.msgIOCtrl(payload)
-	var t *time.Timer
-	t = time.AfterFunc(1, func() {
+	// Sent now and again every second until the answer comes: either side's
+	// packet can get lost. (A timer that resets itself could fire before it
+	// was stored, and then never send again.)
+	send := func() {
 		if conn := c.getClientConn(); conn != nil {
-			if _, err := conn.Write(frame); err == nil && t != nil {
-				t.Reset(time.Second)
-			}
+			_, _ = conn.Write(frame)
 		}
-	})
-	defer t.Stop()
+	}
+	send()
+	again := time.NewTicker(time.Second)
+	defer again.Stop()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	for {
 		select {
+		case <-again.C:
+			send()
 		case data, ok := <-c.rawCmd:
 			if !ok {
 				return nil, io.EOF
@@ -479,6 +490,12 @@ func (c *DTLSConn) WriteAndWaitIOCtrl(payload []byte, match func([]byte) bool, t
 			return nil, fmt.Errorf("timeout waiting for response")
 		}
 	}
+}
+
+func (c *DTLSConn) Stats() tutk.Stats {
+	s := c.frames.Stats()
+	s.Overflow = int(c.overflow.Load())
+	return s
 }
 
 func (c *DTLSConn) HasTwoWayStreaming() bool {
@@ -511,17 +528,31 @@ func (c *DTLSConn) SetDeadline(t time.Time) error {
 }
 
 func (c *DTLSConn) Close() error {
+	// Closing a DTLS connection sends the camera a goodbye. That needs the
+	// socket, so it comes before everything else is shut. It waits only a
+	// moment: the camera's answer isn't needed.
+	c.mu.Lock()
+	server, client := c.serverConn, c.clientConn
+	c.serverConn, c.clientConn = nil, nil
+	c.mu.Unlock()
+	for _, conn := range []*dtls.Conn{server, client} {
+		if conn == nil {
+			continue
+		}
+		done := make(chan struct{})
+		go func() {
+			_ = conn.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
 	c.cancel()
 
 	c.mu.Lock()
-	if conn := c.serverConn; conn != nil {
-		c.serverConn = nil
-		go conn.Close()
-	}
-	if conn := c.clientConn; conn != nil {
-		c.clientConn = nil
-		go conn.Close()
-	}
 	if c.frames != nil {
 		c.frames.Close()
 	}
@@ -800,6 +831,9 @@ func (c *DTLSConn) queue(ch chan []byte, data []byte) {
 	select {
 	case ch <- b:
 	default:
+		if ch == c.clientBuf {
+			c.overflow.Add(1)
+		}
 		select {
 		case <-ch:
 		default:

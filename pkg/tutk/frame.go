@@ -12,7 +12,7 @@ import (
 
 const (
 	FrameTypeStart     uint8 = 0x08 // Extended start (36-byte header)
-	FrameTypeStartAlt  uint8 = 0x09 // StartAlt (36-byte header)
+	FrameTypeStartAlt  uint8 = 0x09 // Extended end, also of multi-packet frames (36-byte header)
 	FrameTypeCont      uint8 = 0x00 // Continuation (28-byte header)
 	FrameTypeContAlt   uint8 = 0x04 // Continuation alt
 	FrameTypeEndSingle uint8 = 0x01 // Single-packet frame (28-byte)
@@ -185,6 +185,7 @@ func IsStartFrame(frameType uint8) bool {
 func IsEndFrame(frameType uint8) bool {
 	return frameType == FrameTypeEndSingle ||
 		frameType == FrameTypeEndMulti ||
+		frameType == FrameTypeStartAlt ||
 		frameType == FrameTypeEndExt
 }
 
@@ -192,24 +193,30 @@ func IsContinuationFrame(frameType uint8) bool {
 	return frameType == FrameTypeCont || frameType == FrameTypeContAlt
 }
 
-type channelState struct {
-	frameNo    uint32     // current frame being assembled
-	pktTotal   uint16     // expected total packets
-	waitSeq    uint16     // next expected packet index (0, 1, 2, ...)
-	waitData   []byte     // accumulated payload data
-	frameInfo  *FrameInfo // frame info (from end packet)
-	hasStarted bool       // received first packet of frame
-	lastPktIdx uint16     // last received packet index (for OOO detection)
+// maxNewer is how many newer frames may begin before an incomplete one is given
+// up. Until then its missing packets can still arrive late.
+const maxNewer = 5
+
+const maxPackets = 4096 // in one frame
+
+// videoFrame is a frame that is being put together. Packets may come in any
+// order.
+type videoFrame struct {
+	channel byte
+	no      uint32
+	parts   [][]byte
+	have    int
+	info    *FrameInfo // from the end packet
 }
 
-func (cs *channelState) reset() {
-	cs.frameNo = 0
-	cs.pktTotal = 0
-	cs.waitSeq = 0
-	cs.waitData = cs.waitData[:0]
-	cs.frameInfo = nil
-	cs.hasStarted = false
-	cs.lastPktIdx = 0
+// Stats counts what arrived since the connection began.
+type Stats struct {
+	Frames   int // complete video frames
+	Broken   int // video frames given up, because packets were missing
+	Packets  int // video packets
+	Missing  int // video packets that never came, in broken frames
+	Late     int // video packets that came out of order, but were used
+	Overflow int // packets dropped here, because they came faster than they were read
 }
 
 const tsWrapPeriod uint32 = 1000000
@@ -242,20 +249,23 @@ func (t *tsTracker) update(rawTS uint32) uint64 {
 }
 
 type FrameHandler struct {
-	channels map[byte]*channelState
-	videoTS  tsTracker
-	audioTS  tsTracker
-	output   chan *Packet
-	verbose  bool
-	closed   bool
-	closeMu  sync.Mutex
+	pending []*videoFrame   // oldest first
+	last    map[byte]uint32 // newest finished frame of each channel
+	statsMu sync.Mutex
+	stats   Stats
+	videoTS tsTracker
+	audioTS tsTracker
+	output  chan *Packet
+	verbose bool
+	closed  bool
+	closeMu sync.Mutex
 }
 
 func NewFrameHandler(verbose bool) *FrameHandler {
 	return &FrameHandler{
-		channels: make(map[byte]*channelState),
-		output:   make(chan *Packet, 128),
-		verbose:  verbose,
+		last:    make(map[byte]uint32),
+		output:  make(chan *Packet, 128),
+		verbose: verbose,
 	}
 }
 
@@ -318,12 +328,7 @@ func (h *FrameHandler) extractPayload(data []byte, channel byte) ([]byte, *Frame
 		headerSize = 36
 	case FrameTypeStartAlt:
 		headerSize = 36
-		if len(data) >= 22 {
-			pktTotal := binary.LittleEndian.Uint16(data[20:])
-			if pktTotal == 1 {
-				fiSize = frameInfoSize
-			}
-		}
+		fiSize = frameInfoSize
 	case FrameTypeCont, FrameTypeContAlt:
 		headerSize = 28
 	case FrameTypeEndSingle, FrameTypeEndMulti:
@@ -366,94 +371,108 @@ func (h *FrameHandler) extractPayload(data []byte, channel byte) ([]byte, *Frame
 	return data[headerSize:], nil
 }
 
+func (h *FrameHandler) Stats() Stats {
+	h.statsMu.Lock()
+	defer h.statsMu.Unlock()
+	return h.stats
+}
+
 func (h *FrameHandler) handleVideo(channel byte, hdr *PacketHeader, payload []byte, fi *FrameInfo) {
-	cs := h.channels[channel]
-	if cs == nil {
-		cs = &channelState{}
-		h.channels[channel] = cs
+	if hdr.PktTotal > maxPackets || hdr.PktIdx >= hdr.PktTotal {
+		return
 	}
+	h.statsMu.Lock()
+	defer h.statsMu.Unlock()
+	h.stats.Packets++
 
-	// New frame number - reset and start fresh
-	if hdr.FrameNo != cs.frameNo {
-		// Check if previous frame was incomplete
-		if cs.hasStarted && cs.waitSeq < cs.pktTotal {
-			fmt.Fprintf(os.Stderr, "[DROP] ch=0x%02x #%d INCOMPLETE: got %d/%d pkts\n",
-				channel, cs.frameNo, cs.waitSeq, cs.pktTotal)
+	if last, ok := h.last[channel]; ok {
+		switch age := int32(last - hdr.FrameNo); {
+		case age > 1000: // the camera started counting again
+			delete(h.last, channel)
+			h.pending = nil
+		case age >= 0: // already finished or given up
+			return
 		}
-		cs.reset()
-		cs.frameNo = hdr.FrameNo
-		cs.pktTotal = hdr.PktTotal
 	}
 
-	// If packet index doesn't match expected, reset (data loss)
-	if hdr.PktIdx != cs.waitSeq {
-		fmt.Fprintf(os.Stderr, "[OOO] ch=0x%02x #%d frameType=0x%02x pktTotal=%d expected pkt %d, got %d - reset\n",
-			channel, hdr.FrameNo, hdr.FrameType, hdr.PktTotal, cs.waitSeq, hdr.PktIdx)
-		cs.reset()
-		return
+	f := h.frame(channel, hdr)
+	if int(hdr.PktTotal) != len(f.parts) || f.parts[hdr.PktIdx] != nil {
+		return // doesn't fit, or a duplicate
 	}
-
-	// First packet - mark as started
-	if cs.waitSeq == 0 {
-		cs.hasStarted = true
+	if int(hdr.PktIdx) < f.have {
+		h.stats.Late++ // packets after this one came first
 	}
-
-	cs.waitData = append(cs.waitData, payload...)
-	cs.waitSeq++
-
-	// Store frame info if present
+	f.parts[hdr.PktIdx] = append([]byte{}, payload...) // the buffer is reused
+	f.have++
 	if fi != nil {
-		cs.frameInfo = fi
+		f.info = fi
 	}
 
-	// Check if frame is complete
-	if cs.waitSeq != cs.pktTotal || cs.frameInfo == nil {
-		return
+	for len(h.pending) > 0 {
+		f = h.pending[0]
+		if f.have < len(f.parts) && len(h.pending) <= maxNewer {
+			return
+		}
+		h.pending = h.pending[1:]
+		h.last[f.channel] = f.no
+		if f.have == len(f.parts) && h.finish(f) {
+			h.stats.Frames++
+		} else {
+			h.stats.Broken++
+			h.stats.Missing += len(f.parts) - f.have
+		}
 	}
+}
 
-	fi = cs.frameInfo
-	defer cs.reset()
+// frame returns the frame that a packet belongs to.
+func (h *FrameHandler) frame(channel byte, hdr *PacketHeader) *videoFrame {
+	at := len(h.pending)
+	for i, f := range h.pending {
+		if f.channel != channel {
+			continue
+		}
+		if f.no == hdr.FrameNo {
+			return f
+		}
+		if int32(f.no-hdr.FrameNo) > 0 && i < at {
+			at = i
+		}
+	}
+	f := &videoFrame{channel: channel, no: hdr.FrameNo, parts: make([][]byte, hdr.PktTotal)}
+	h.pending = append(h.pending, nil)
+	copy(h.pending[at+1:], h.pending[at:])
+	h.pending[at] = f
+	return f
+}
 
-	if fi.PayloadSize > 0 && uint32(len(cs.waitData)) != fi.PayloadSize {
+func (h *FrameHandler) finish(f *videoFrame) bool {
+	fi := f.info
+	if fi == nil {
+		return false
+	}
+	var data []byte
+	for _, part := range f.parts {
+		data = append(data, part...)
+	}
+	if fi.PayloadSize > 0 && uint32(len(data)) != fi.PayloadSize {
 		fmt.Fprintf(os.Stderr, "[SIZE] ch=0x%02x #%d mismatch: expected %d, got %d\n",
-			channel, cs.frameNo, fi.PayloadSize, len(cs.waitData))
-		return
+			f.channel, f.no, fi.PayloadSize, len(data))
+		return false
 	}
-
-	if len(cs.waitData) == 0 {
-		return
+	if len(data) == 0 {
+		return false
 	}
 
 	accumUS := h.videoTS.update(fi.Timestamp)
-	rtpTS := uint32(accumUS * 90000 / 1000000)
-
-	pkt := &Packet{
-		Channel:    channel,
-		Payload:    append([]byte{}, cs.waitData...),
+	h.queue(&Packet{
+		Channel:    f.channel,
+		Payload:    data,
 		Codec:      fi.CodecID,
-		Timestamp:  rtpTS,
+		Timestamp:  uint32(accumUS * 90000 / 1000000),
 		IsKeyframe: fi.IsKeyframe(),
 		FrameNo:    fi.FrameNo,
-	}
-
-	if h.verbose {
-		frameType := "P"
-		if fi.IsKeyframe() {
-			frameType = "KEY"
-		}
-		fmt.Fprintf(os.Stderr, "[OK] ch=0x%02x #%d codec=0x%02x %s size=%d\n",
-			channel, fi.FrameNo, fi.CodecID, frameType, len(pkt.Payload))
-		fmt.Fprintf(os.Stderr, "  [0-1]codec=0x%02x [2]flags=0x%x [3]=%d [4]=%d\n",
-			fi.CodecID, fi.Flags, fi.CamIndex, fi.OnlineNum)
-		fmt.Fprintf(os.Stderr, "  [5]=%d [6]=%d [7]=%d [8-11]ts=%d\n",
-			fi.FPS, fi.ResTier, fi.Bitrate, fi.Timestamp)
-		fmt.Fprintf(os.Stderr, "  [12-15]=0x%x [16-19]payload=%d [20-23]frameNo=%d\n",
-			fi.SessionID, fi.PayloadSize, fi.FrameNo)
-		fmt.Fprintf(os.Stderr, "  rtp_ts=%d accum_us=%d\n", rtpTS, accumUS)
-		fmt.Fprintf(os.Stderr, "  hex: %s\n", dumpHex(fi))
-	}
-
-	h.queue(pkt)
+	})
+	return true
 }
 
 func (h *FrameHandler) handleAudio(payload []byte, fi *FrameInfo) {

@@ -146,48 +146,49 @@ func (c *Client) GetBackchannelCodec() (codecID byte, sampleRate uint32, channel
 }
 
 func (c *Client) SetResolution(quality byte) error {
-	var frameSize uint8
-	var bitrate uint16
-
-	switch quality {
-	case 0: // Auto/HD - use model's best
-		frameSize = c.hdFrameSize()
-		bitrate = BitrateMax
-	case FrameSize360P: // 1 = SD/360P
-		frameSize = FrameSize360P
-		bitrate = BitrateSD
-	case FrameSize720P: // 2 = 720P
-		frameSize = FrameSize720P
-		bitrate = BitrateMax
-	case FrameSize2K: // 3 = 2K
-		if c.is2K() {
-			frameSize = FrameSize2K
-		} else {
-			frameSize = c.hdFrameSize()
-		}
-		bitrate = BitrateMax
-	case FrameSizeFloodlight: // 4 = Floodlight
-		frameSize = c.hdFrameSize()
-		bitrate = BitrateMax
-	default:
-		frameSize = quality
-		bitrate = BitrateMax
-	}
+	frameSize, bitrate := c.resolution(quality)
 
 	if c.verbose {
 		fmt.Fprintf(os.Stderr, "[Wyze] SetResolution: quality=%d frameSize=%d bitrate=%d model=%s\n", quality, frameSize, bitrate, c.model)
 	}
 
+	cmd, answer := c.resolutionCmd(frameSize, bitrate)
+	_, err := c.conn.WriteAndWaitIOCtrl(cmd, c.matchHL(answer), 5*time.Second)
+	return err
+}
+
+// AskResolution sends the quality again without waiting for the answer, so
+// that the camera starts over with a full picture.
+func (c *Client) AskResolution(quality byte) {
+	cmd, _ := c.resolutionCmd(c.resolution(quality))
+	_ = c.conn.WriteIOCtrl(cmd)
+}
+
+func (c *Client) resolution(quality byte) (frameSize uint8, bitrate uint16) {
+	switch quality {
+	case 0: // Auto/HD - use model's best
+		return c.hdFrameSize(), BitrateMax
+	case FrameSize360P: // 1 = SD/360P
+		return FrameSize360P, BitrateSD
+	case FrameSize720P: // 2 = 720P
+		return FrameSize720P, BitrateMax
+	case FrameSize2K: // 3 = 2K
+		if c.is2K() {
+			return FrameSize2K, BitrateMax
+		}
+		return c.hdFrameSize(), BitrateMax
+	case FrameSizeFloodlight: // 4 = Floodlight
+		return c.hdFrameSize(), BitrateMax
+	}
+	return quality, BitrateMax
+}
+
+func (c *Client) resolutionCmd(frameSize uint8, bitrate uint16) ([]byte, uint16) {
 	// Use K10052 (doorbell format) for certain models
 	if c.useDoorbellResolution() {
-		k10052 := c.buildK10052(frameSize, bitrate)
-		_, err := c.conn.WriteAndWaitIOCtrl(k10052, c.matchHL(KCmdSetResolutionDBRes), 5*time.Second)
-		return err
+		return c.buildK10052(frameSize, bitrate), KCmdSetResolutionDBRes
 	}
-
-	k10056 := c.buildK10056(frameSize, bitrate)
-	_, err := c.conn.WriteAndWaitIOCtrl(k10056, c.matchHL(KCmdSetResolutionResp), 5*time.Second)
-	return err
+	return c.buildK10056(frameSize, bitrate), KCmdSetResolutionResp
 }
 
 func (c *Client) StartVideo() error {
@@ -284,6 +285,15 @@ func (c *Client) Close() error {
 	c.StopIntercom()
 
 	if c.conn != nil {
+		// Without this the camera goes on sending video to a closed port
+		// until it gives up on us, which takes many seconds. That fills the
+		// camera's Wi-Fi, and its next connection fails. No answer is
+		// awaited: the packets are sent twice in case one gets lost.
+		for i := 0; i < 2; i++ {
+			_ = c.conn.WriteIOCtrl(c.buildK10010(MediaTypeVideo, false))
+			_ = c.conn.WriteIOCtrl(c.buildK10010(MediaTypeAudio, false))
+			time.Sleep(20 * time.Millisecond)
+		}
 		c.conn.Close()
 	}
 
