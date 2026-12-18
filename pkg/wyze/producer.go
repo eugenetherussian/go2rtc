@@ -23,6 +23,11 @@ type Producer struct {
 	held   []*tutk.Packet // read by probe: a full picture and what follows it
 }
 
+// Resending tells whether the camera resends lost media packets.
+func (p *Producer) Resending() bool {
+	return p.client.Resending()
+}
+
 // Stats counts what arrived since the connection began.
 func (p *Producer) Stats() tutk.Stats {
 	return p.client.conn.Stats()

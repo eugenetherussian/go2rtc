@@ -57,6 +57,7 @@ wyze://[IP]?uid=[P2P_ID]&enr=[ENR]&mac=[MAC]&model=[MODEL]&subtype=[hd|sd]&dtls=
 | `subtype`    | Camera resolution: `hd` or `sd` (default: `hd`)     |
 | `parent_mac` | Base station MAC, for cameras behind a base station |
 | `parent_enr` | Base station ENR, for cameras behind a base station |
+| `resend`     | `false` turns off asking for lost packets again     |
 
 ## Configuration
 
@@ -83,6 +84,10 @@ streams:
 - The camera is selected by MAC and woken up, so the first frame takes a few seconds longer.
 - The camera answers the challenge with status 6; the key is the camera's ENR followed by the base station's.
 - Video only: the camera's G.726 audio isn't supported, so the stream has no audio track.
+
+### Lost Packets
+
+A keyframe is sent as hundreds of packets, and one lost packet loses the whole frame, so the video can't start or freezes until the next one. The camera is asked to resend lost packets, as the Wyze app does. Cameras that can't resend send plain packets, and get plain ACKs. Add `resend=false` to turn it off.
 
 ### Two-Way Audio
 

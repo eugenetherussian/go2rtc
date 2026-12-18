@@ -130,7 +130,7 @@ func TestCloseWhileAckTickerRunning(t *testing.T) {
 	binary.LittleEndian.PutUint16(resp, magicAVLoginResp)
 	c.rawCmd <- resp
 
-	if err := c.AVClientStart(time.Second); err != nil {
+	if err := c.AVClientStart(time.Second, false); err != nil {
 		t.Fatal(err)
 	}
 

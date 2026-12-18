@@ -82,6 +82,11 @@ type DTLSConn struct {
 	wg      sync.WaitGroup
 	mu      sync.RWMutex
 	stateMu sync.Mutex
+	ackMu   sync.Mutex
+	writeMu sync.Mutex
+
+	// reliable asks the camera to resend lost media packets, if it can.
+	reliable reliableMedia
 
 	// recvDeadline limits AVRecvFrameData, in Unix nanoseconds; zero means none.
 	recvDeadline atomic.Int64
@@ -176,10 +181,15 @@ func DialDTLS(host string, port int, uid, authKey, enr string, verbose bool) (*D
 	return c, nil
 }
 
-func (c *DTLSConn) AVClientStart(timeout time.Duration) error {
+// AVClientStart logs in to the camera's media channel. With resend, the camera
+// is asked to resend lost media packets. A camera that can't goes on without.
+func (c *DTLSConn) AVClientStart(timeout time.Duration, resend bool) error {
+	if resend {
+		c.reliable.enable()
+	}
 	randomID := tutk.GenSessionID()
-	pkt1 := c.msgAVLogin(magicAVLogin1, 570, 0x0001, randomID)
-	pkt2 := c.msgAVLogin(magicAVLogin2, 572, 0x0000, randomID)
+	pkt1 := c.msgAVLogin(magicAVLogin1, 570, 0x0001, randomID, resend)
+	pkt2 := c.msgAVLogin(magicAVLogin2, 572, 0x0000, randomID, resend)
 	pkt2[20]++ // pkt2 has randomID incremented by 1
 
 	conn := c.getClientConn()
@@ -216,14 +226,20 @@ func (c *DTLSConn) AVClientStart(timeout time.Duration) error {
 				c.hasTwoWayStreaming = data[31] == 1
 				c.mu.Unlock()
 
-				ack := c.msgACK()
-				conn.Write(ack)
+				if err := c.sendACK(conn); err != nil {
+					return err
+				}
 
-				// Start ACK sender for continuous streaming
+				// Start ACK sender for continuous streaming. Resending needs
+				// quick ACKs, or the camera skips frames when its buffer fills.
+				ackInterval := 100 * time.Millisecond
+				if resend {
+					ackInterval = 20 * time.Millisecond
+				}
 				c.wg.Add(1)
 				go func() {
 					defer c.wg.Done()
-					ackTicker := time.NewTicker(100 * time.Millisecond)
+					ackTicker := time.NewTicker(ackInterval)
 					defer ackTicker.Stop()
 
 					for {
@@ -231,9 +247,9 @@ func (c *DTLSConn) AVClientStart(timeout time.Duration) error {
 						case <-c.ctx.Done():
 							return
 						case <-ackTicker.C:
-							if conn := c.getClientConn(); conn != nil {
-								ack := c.msgACK()
-								conn.Write(ack)
+							if err := c.sendACK(conn); err != nil {
+								c.fail(err)
+								return
 							}
 						}
 					}
@@ -393,6 +409,9 @@ func (c *DTLSConn) Write(data []byte) error {
 }
 
 func (c *DTLSConn) WriteDTLS(payload []byte, channel byte) error {
+	// The client and server DTLS channels share c.seq.
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	var frame []byte
 	if c.isCC51 {
 		frame = c.msgTxDataCC51(payload, channel)
@@ -479,8 +498,7 @@ func (c *DTLSConn) WriteAndWaitIOCtrl(payload []byte, match func([]byte) bool, t
 			}
 
 			if conn := c.getClientConn(); conn != nil {
-				ack := c.msgACK()
-				conn.Write(ack)
+				_ = c.sendACK(conn)
 			}
 
 			if match(data) {
@@ -495,6 +513,7 @@ func (c *DTLSConn) WriteAndWaitIOCtrl(payload []byte, match func([]byte) bool, t
 func (c *DTLSConn) Stats() tutk.Stats {
 	s := c.frames.Stats()
 	s.Overflow = int(c.overflow.Load())
+	s.Resent, s.GivenUp, s.Twice = c.reliable.counts()
 	return s
 }
 
@@ -689,10 +708,7 @@ func (c *DTLSConn) worker() {
 
 		n, err := conn.Read(buf)
 		if err != nil {
-			c.mu.Lock()
-			c.err = err
-			c.mu.Unlock()
-			c.cancel()
+			c.fail(err)
 			return
 		}
 
@@ -701,6 +717,29 @@ func (c *DTLSConn) worker() {
 		}
 
 		data := buf[:n]
+		packets, stats, handled, err := c.reliable.handle(data, time.Now())
+		if err != nil {
+			c.fail(err)
+			return
+		}
+		if stats != nil {
+			if _, err := conn.Write(stats); err != nil {
+				c.fail(err)
+				return
+			}
+		}
+		for _, packet := range packets {
+			c.frames.Handle(packet)
+		}
+		if handled {
+			if data[0] == 0x0c && data[1]&5 != 0 {
+				if err := c.sendACK(conn); err != nil {
+					c.fail(err)
+					return
+				}
+			}
+			continue
+		}
 		magic := binary.LittleEndian.Uint16(data)
 
 		if c.verbose {
@@ -740,6 +779,9 @@ func (c *DTLSConn) worker() {
 		default:
 			channel := data[0]
 			if channel == tutk.ChannelAudio || channel == tutk.ChannelIVideo || channel == tutk.ChannelPVideo {
+				// Media without the resend envelope: the camera didn't take
+				// the resend flag, so it must get the plain ACKs.
+				c.reliable.disable()
 				c.frames.Handle(data)
 			}
 		}
@@ -905,7 +947,7 @@ func (c *DTLSConn) msgSession() []byte {
 	return b
 }
 
-func (c *DTLSConn) msgAVLogin(magic uint16, size int, flags uint16, randomID []byte) []byte {
+func (c *DTLSConn) msgAVLogin(magic uint16, size int, flags uint16, randomID []byte, resend bool) []byte {
 	b := make([]byte, size)
 	binary.LittleEndian.PutUint16(b, magic)
 	binary.LittleEndian.PutUint16(b[2:], protoVersion)
@@ -916,6 +958,10 @@ func (c *DTLSConn) msgAVLogin(magic uint16, size int, flags uint16, randomID []b
 	copy(b[280:], c.enr)                                // password/ENR
 	binary.LittleEndian.PutUint32(b[540:], 4)           // security_mode ?
 	binary.LittleEndian.PutUint32(b[552:], defaultCaps) // capabilities
+	// Resend flag after the two 257-byte credential fields.
+	if resend {
+		b[538] = 1
+	}
 	return b
 }
 
@@ -1093,4 +1139,38 @@ func hexDump(data []byte) string {
 		result += fmt.Sprintf("    ... (truncated, showing %d of %d bytes)\n", maxBytes, totalLen)
 	}
 	return result
+}
+
+// Resending tells whether the camera resends lost media packets.
+func (c *DTLSConn) Resending() bool { return c.reliable.active() }
+
+// fail records the first error and stops the background goroutines.
+func (c *DTLSConn) fail(err error) {
+	c.mu.Lock()
+	if c.err == nil {
+		c.err = err
+	}
+	c.mu.Unlock()
+	c.cancel()
+}
+
+// sendACK sends a selective ACK when the camera resends, or the plain ACK
+// otherwise.
+func (c *DTLSConn) sendACK(conn *dtls.Conn) error {
+	c.ackMu.Lock()
+	defer c.ackMu.Unlock()
+	ack, err := c.reliable.ack(time.Now())
+	if err != nil {
+		return err
+	}
+	if ack == nil {
+		ack = c.msgACK()
+	} else {
+		c.stateMu.Lock()
+		binary.LittleEndian.PutUint32(ack[4:], c.avSeq)
+		c.avSeq++
+		c.stateMu.Unlock()
+	}
+	_, err = conn.Write(ack)
+	return err
 }

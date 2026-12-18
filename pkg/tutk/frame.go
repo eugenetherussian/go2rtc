@@ -217,6 +217,9 @@ type Stats struct {
 	Missing  int // video packets that never came, in broken frames
 	Late     int // video packets that came out of order, but were used
 	Overflow int // packets dropped here, because they came faster than they were read
+	Resent   int // media packets the camera sent again, because they were lost
+	GivenUp  int // media packets that were lost, and not sent again in time
+	Twice    int // media packets that came again, when they weren't needed
 }
 
 const tsWrapPeriod uint32 = 1000000

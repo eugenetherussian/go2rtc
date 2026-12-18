@@ -64,6 +64,10 @@ type Client struct {
 	parentEnr string
 	parentMac string
 
+	// resend asks the camera to resend lost media packets. Without it, one lost
+	// packet loses a whole keyframe. Cameras that can't, ignore it.
+	resend bool
+
 	authKey string
 	verbose bool
 
@@ -105,6 +109,8 @@ func Dial(rawURL string) (*Client, error) {
 
 		parentEnr: query.Get("parent_enr"),
 		parentMac: query.Get("parent_mac"),
+
+		resend: query.Get("resend") != "false",
 	}
 
 	c.authKey = string(dtls.CalculateAuthKey(c.dtlsEnr(), c.dtlsMac()))
@@ -152,6 +158,12 @@ func (c *Client) dtlsMac() string {
 		return c.parentMac
 	}
 	return c.mac
+}
+
+// Resending tells whether the camera resends lost media packets. It is known
+// once media came.
+func (c *Client) Resending() bool {
+	return c.conn != nil && c.conn.Resending()
 }
 
 func (c *Client) SupportsAudio() bool {
@@ -360,7 +372,7 @@ func (c *Client) doAVLogin() error {
 		fmt.Fprintf(os.Stderr, "[Wyze] Sending AV Login\n")
 	}
 
-	if err := c.conn.AVClientStart(5 * time.Second); err != nil {
+	if err := c.conn.AVClientStart(5*time.Second, c.resend); err != nil {
 		return fmt.Errorf("wyze: av login failed: %w", err)
 	}
 
