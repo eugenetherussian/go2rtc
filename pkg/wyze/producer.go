@@ -18,9 +18,29 @@ import (
 
 type Producer struct {
 	core.Connection
-	client *Client
-	model  string
-	held   []*tutk.Packet // read by probe: a full picture and what follows it
+	client  *Client
+	model   string
+	quality byte
+	held    []*tutk.Packet // read by probe: a full picture and what follows it
+
+	// After a picture was lost, the ones that follow build on it and smear,
+	// until the next full picture. So the camera is asked for one at once.
+	broken int       // pictures lost so far
+	asked  time.Time // when a full picture was last asked for
+}
+
+// askAgain is the shortest time between two requests for a full picture.
+const askAgain = 1500 * time.Millisecond
+
+// recover asks for a full picture if one was lost since the last check.
+func (p *Producer) recover(keyframe bool) {
+	broken := p.client.conn.Stats().Broken
+	lost := broken > p.broken
+	p.broken = broken
+	if lost && !keyframe && time.Since(p.asked) >= askAgain {
+		p.asked = time.Now()
+		p.client.AskResolution(p.quality)
+	}
 }
 
 // Resending tells whether the camera resends lost media packets.
@@ -81,9 +101,11 @@ func NewProducer(rawURL string) (*Producer, error) {
 			Medias:     medias,
 			Transport:  client,
 		},
-		client: client,
-		model:  query.Get("model"),
-		held:   held,
+		client:  client,
+		model:   query.Get("model"),
+		quality: quality,
+		held:    held,
+		broken:  client.conn.Stats().Broken, // lost while probing: already asked for
 	}
 
 	return prod, nil
@@ -108,6 +130,7 @@ func (p *Producer) Start() error {
 
 		switch codecID := pkt.Codec; codecID {
 		case tutk.CodecH264:
+			p.recover(pkt.IsKeyframe)
 			name = core.CodecH264
 			pkt2 = &core.Packet{
 				Header:  rtp.Header{SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
@@ -115,6 +138,7 @@ func (p *Producer) Start() error {
 			}
 
 		case tutk.CodecH265:
+			p.recover(pkt.IsKeyframe)
 			name = core.CodecH265
 			pkt2 = &core.Packet{
 				Header:  rtp.Header{SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
@@ -200,7 +224,6 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 	// after it's told the quality, and then rarely: if that one is lost, ask
 	// again, which makes it send a new one.
 	asked := time.Now()
-	const askAgain = 1500 * time.Millisecond
 	_ = client.SetDeadline(deadline)
 
 	for {
