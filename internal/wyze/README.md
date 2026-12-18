@@ -87,7 +87,7 @@ streams:
 
 ### Lost Packets
 
-A keyframe is sent as hundreds of packets, and one lost packet loses the whole frame, so the video can't start or freezes until the next one. The camera is asked to resend lost packets, as the Wyze app does. Cameras that can't resend send plain packets, and get plain ACKs. Add `resend=false` to turn it off.
+A keyframe is sent as hundreds of packets, and one lost packet loses the whole frame, so the video can't start or freezes until the next one. The camera is asked to resend lost packets, as the Wyze app does. Cameras that can't resend send plain packets, and get plain ACKs. Add `resend=false` to turn it off. It's off by default for the Video Doorbell v2 (HL_DB2), which resends more than it sends at first and then stops; add `resend=true` to try it anyway.
 
 HD video starts at bitrate 180, as in Wyze's own clients, not the camera's top value of 240. While the link loses many packets (a lost picture, a packet not resent in time, or more than 10% resent, over 5 s), the camera is asked for 120, then 60. After 5 s without that, the bitrate goes back up one step.
 
