@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -232,6 +233,17 @@ func (p *Producer) Start() error {
 	}
 }
 
+// codecList names codec IDs in order, for an error.
+func codecList(codecs map[byte]bool) string {
+	var list []string
+	for id := 0; id < 256; id++ {
+		if codecs[byte(id)] {
+			list = append(list, fmt.Sprintf("0x%02x", id))
+		}
+	}
+	return strings.Join(list, ", ")
+}
+
 // askUntilPicture asks the camera for a full picture every askAgain, until
 // the returned stop is called. Stop waits for a request being sent, and can be
 // called more than once.
@@ -265,7 +277,14 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 	var unsupportedAudio bool
 	var held []*tutk.Packet
 	var videoPackets int
-	deadline := time.Now().Add(core.ProbeTimeout)
+	var others int               // packets that aren't video
+	var codecs = map[byte]bool{} // what they were
+	wait := core.ProbeTimeout
+	if client.parentMac != "" {
+		// A battery camera behind a base station wakes up first.
+		wait = 6 * core.ProbeTimeout
+	}
+	deadline := time.Now().Add(wait)
 	// A video can only start with a full picture. The camera sends one right
 	// after it's told the quality, and then rarely: if that one is lost, or
 	// the camera doesn't answer, ask again, which makes it send a new one.
@@ -285,10 +304,13 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 			}
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				// Say what came, to tell a silent camera from damaged video.
-				if videoPackets == 0 {
-					return nil, nil, fmt.Errorf("wyze: probe: no video in %s", core.ProbeTimeout)
+				if videoPackets == 0 && others > 0 {
+					return nil, nil, fmt.Errorf("wyze: probe: no video in %s, %d other packets came, codecs %s", wait, others, codecList(codecs))
 				}
-				return nil, nil, fmt.Errorf("wyze: probe: no full picture in %s, %d other pictures came", core.ProbeTimeout, videoPackets)
+				if videoPackets == 0 {
+					return nil, nil, fmt.Errorf("wyze: probe: no video in %s", wait)
+				}
+				return nil, nil, fmt.Errorf("wyze: probe: no full picture in %s, %d other pictures came", wait, videoPackets)
 			}
 			return nil, nil, fmt.Errorf("wyze: probe: %w", err)
 		}
@@ -298,6 +320,9 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 		switch pkt.Codec {
 		case tutk.CodecH264, tutk.CodecH265, tutk.CodecMJPEG:
 			videoPackets++
+		default:
+			others++
+			codecs[pkt.Codec] = true
 		}
 		hadVideo := vcodec != nil
 
