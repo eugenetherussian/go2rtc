@@ -187,6 +187,7 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 
 	var vcodec, acodec *core.Codec
 	var tutkAudioCodec byte
+	var unsupportedAudio bool
 	var held []*tutk.Packet
 	var videoPackets int
 	deadline := time.Now().Add(core.ProbeTimeout)
@@ -279,13 +280,17 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 			if vcodec == nil {
 				vcodec = &core.Codec{Name: core.CodecJPEG, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}
 			}
+		default:
+			if tutk.IsAudioCodec(pkt.Codec) && acodec == nil {
+				unsupportedAudio = true // e.g. G.726 on Wyze Cam Outdoor: continue with video only
+			}
 		}
 
 		if vcodec != nil {
 			held = append(held, pkt)
 		}
 
-		if vcodec != nil && (acodec != nil || !client.SupportsAudio()) {
+		if vcodec != nil && (acodec != nil || unsupportedAudio || !client.SupportsAudio()) {
 			break
 		}
 		// Sound usually comes with the first picture. A camera whose sound
