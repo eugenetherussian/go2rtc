@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,7 +34,7 @@ type Producer struct {
 }
 
 // askAgain is the shortest time between two requests for a full picture.
-const askAgain = 1500 * time.Millisecond
+const askAgain = time.Second
 
 // recover asks for a full picture if one was lost since the last check. While
 // the link loses many packets it also asks for a lower bitrate, and for a
@@ -231,6 +232,31 @@ func (p *Producer) Start() error {
 	}
 }
 
+// askUntilPicture asks the camera for a full picture every askAgain, until
+// the returned stop is called. Stop waits for a request being sent, and can be
+// called more than once.
+func askUntilPicture(client *Client, quality byte) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(askAgain)
+		defer tick.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-tick.C:
+				client.AskResolution(quality)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(quit) })
+		<-done
+	}
+}
+
 func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) {
 	client.SetResolution(quality)
 
@@ -241,9 +267,10 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 	var videoPackets int
 	deadline := time.Now().Add(core.ProbeTimeout)
 	// A video can only start with a full picture. The camera sends one right
-	// after it's told the quality, and then rarely: if that one is lost, ask
-	// again, which makes it send a new one.
-	asked := time.Now()
+	// after it's told the quality, and then rarely: if that one is lost, or
+	// the camera doesn't answer, ask again, which makes it send a new one.
+	stop := askUntilPicture(client, quality)
+	defer stop()
 	_ = client.SetDeadline(deadline)
 
 	for {
@@ -271,10 +298,6 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 		switch pkt.Codec {
 		case tutk.CodecH264, tutk.CodecH265, tutk.CodecMJPEG:
 			videoPackets++
-			if vcodec == nil && time.Since(asked) >= askAgain {
-				asked = time.Now()
-				client.AskResolution(quality)
-			}
 		}
 		hadVideo := vcodec != nil
 
@@ -336,6 +359,9 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 
 		if vcodec != nil {
 			held = append(held, pkt)
+			if !hadVideo {
+				stop()
+			}
 		}
 
 		if vcodec != nil && (acodec != nil || unsupportedAudio || !client.SupportsAudio()) {
