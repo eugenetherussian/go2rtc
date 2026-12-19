@@ -233,6 +233,22 @@ func (p *Producer) Start() error {
 	}
 }
 
+// sound is how a camera sent its sound.
+type sound struct {
+	codec core.Codec
+	id    byte // TUTK codec
+}
+
+var sounds sync.Map // the last sound of each camera, by UID and MAC
+
+func lastSound(client *Client) (sound, bool) {
+	v, ok := sounds.Load(client.uid + client.mac)
+	if !ok {
+		return sound{}, false
+	}
+	return v.(sound), true
+}
+
 // codecList names codec IDs in order, for an error.
 func codecList(codecs map[byte]bool) string {
 	var list []string
@@ -402,6 +418,17 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 	}
 
 	_ = client.SetDeadline(time.Time{})
+
+	if acodec != nil {
+		sounds.Store(client.uid+client.mac, sound{*acodec, tutkAudioCodec})
+	} else if !unsupportedAudio && client.SupportsAudio() {
+		// The sound didn't come in time, but it can still come later. Ask for
+		// it again, and expect what the camera sent the last time.
+		client.AskAudio()
+		if last, ok := lastSound(client); ok {
+			acodec, tutkAudioCodec = &last.codec, last.id
+		}
+	}
 
 	medias := []*core.Media{
 		{

@@ -245,6 +245,11 @@ func (c *Client) StartAudio() error {
 	return err
 }
 
+// AskAudio asks for the sound without waiting for the answer.
+func (c *Client) AskAudio() {
+	_ = c.conn.WriteIOCtrl(c.buildK10010(MediaTypeAudio, true))
+}
+
 func (c *Client) StartIntercom() error {
 	if c.conn == nil {
 		return fmt.Errorf("connection is nil")
