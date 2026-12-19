@@ -83,7 +83,8 @@ streams:
 - The camera and its base station share one P2P UID. The DTLS session uses the base station's ENR and MAC.
 - The camera is selected by MAC and woken up, so the first frame takes a few seconds longer.
 - The camera answers the challenge with status 6; the key is the camera's ENR followed by the base station's.
-- Video only: the camera's G.726 audio isn't supported, so the stream has no audio track.
+- The camera labels its audio as G.726, but it's PCMA.
+- The camera keeps video that its link to the base station can't carry, and sends it late, so HD can fall far behind. It is then asked for a lower bitrate, at the same resolution. `subtype=sd` needs much less.
 
 ### Lost Packets
 
@@ -113,7 +114,7 @@ Two-way audio (intercom) is supported automatically. When a consumer sends audio
 | Wyze Cam OG Telephoto       |                |              | Gwell*   |            |            |
 | Wyze Cam OG (2025)          |                |              | Gwell*   |            |            |
 | Wyze Cam Outdoor v2         |                |              | TUTK     |            |            |
-| Wyze Cam Outdoor v1         | WVOD1          | 4.17.4.450   | TUTK     | TransCode  | h264**     |
+| Wyze Cam Outdoor v1         | WVOD1          | 4.17.4.450   | TUTK     | TransCode  | h264, pcma** |
 | Wyze Cam Floodlight Pro     |                |              | ?        |            |            |
 | Wyze Cam Floodlight v2      |                |              | TUTK     |            |            |
 | Wyze Cam Floodlight         |                |              | TUTK     |            |            |
@@ -130,4 +131,4 @@ Two-way audio (intercom) is supported automatically. When a consumer sends audio
 
 _* Gwell based protocols are not yet supported._
 
-_** Via its base station (WVODB1, firmware 4.16.4.545). The camera's G.726 audio isn't supported._
+_** Via its base station (WVODB1, firmware 4.16.4.545)._

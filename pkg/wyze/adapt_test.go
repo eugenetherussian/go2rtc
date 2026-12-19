@@ -96,3 +96,34 @@ func TestWantResend(t *testing.T) {
 		}
 	}
 }
+
+func TestAdapterWhenVideoComesLate(t *testing.T) {
+	var a adapter
+	now := time.Unix(0, 0)
+	a.check(now, tutk.Stats{})
+	now = now.Add(time.Second) // less than a window
+	if a.check(now, tutk.Stats{Behind: maxBehind}) {
+		t.Fatal("a short delay changed the bitrate")
+	}
+	if !a.check(now, tutk.Stats{Behind: maxBehind + 1}) || a.bitrate() != 60 {
+		t.Fatalf("late video: bitrate %d, want 60 at once", a.bitrate())
+	}
+	// It stays there while the video is late, and then goes up step by step.
+	for i := 0; i < 5; i++ {
+		now = now.Add(adaptWindow)
+		if a.check(now, tutk.Stats{Behind: 10 * time.Second}) {
+			t.Fatal("changed while the video is late")
+		}
+	}
+	a.check(now.Add(time.Second), tutk.Stats{Behind: 10 * time.Second})
+	now = now.Add(adaptWindow)
+	if a.check(now, tutk.Stats{}) { // the camera has just skipped the late video
+		t.Fatal("raised after a single picture on time")
+	}
+	for _, want := range []uint16{120, 180} {
+		now = now.Add(adaptRaise)
+		if !a.check(now, tutk.Stats{}) || a.bitrate() != want {
+			t.Fatalf("on time again: bitrate %d, want %d", a.bitrate(), want)
+		}
+	}
+}

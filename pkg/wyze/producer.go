@@ -38,14 +38,15 @@ type Producer struct {
 const askAgain = time.Second
 
 // recover asks for a full picture if one was lost since the last check. While
-// the link loses many packets it also asks for a lower bitrate, and for a
-// higher one again once the link is clean.
+// the link loses many packets or the video comes late, it also asks for a lower
+// bitrate, and for a higher one again once neither happens.
 func (p *Producer) recover(keyframe bool) {
 	stats := p.client.conn.Stats()
 	now := time.Now()
 	lost := stats.Broken > p.broken
 	p.broken = stats.Broken
 	if p.quality != FrameSize360P && p.client.adapt.check(now, stats) {
+		lastLevels.Store(p.client.uid+p.client.mac, p.client.adapt.level)
 		p.asked = now
 		p.client.AskResolution(p.quality) // also starts over with a full picture
 		_, bitrate := p.client.resolution(p.quality)
@@ -103,6 +104,10 @@ func NewProducer(rawURL string) (*Producer, error) {
 		quality = FrameSize360P
 	default:
 		quality = core.ParseByte(s)
+	}
+
+	if level, ok := lastLevels.Load(client.uid + client.mac); ok {
+		client.adapt.level = level.(int)
 	}
 
 	medias, held, err := probe(client, quality)
@@ -174,7 +179,7 @@ func (p *Producer) Start() error {
 				Payload: pkt.Payload,
 			}
 
-		case tutk.CodecPCMA:
+		case tutk.CodecPCMA, codecOutdoor:
 			name = core.CodecPCMA
 			pkt2 = &core.Packet{
 				Header:  rtp.Header{Version: 2, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
@@ -232,6 +237,10 @@ func (p *Producer) Start() error {
 		}
 	}
 }
+
+// codecOutdoor is what Wyze Cam Outdoor calls its sound. The ID stands for G.726
+// in the TUTK SDK, but the sound is PCMA.
+const codecOutdoor = tutk.CodecG726
 
 // sound is how a camera sent its sound.
 type sound struct {
@@ -362,7 +371,7 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 				acodec = &core.Codec{Name: core.CodecPCMU, ClockRate: pkt.SampleRate, Channels: pkt.Channels}
 				tutkAudioCodec = pkt.Codec
 			}
-		case tutk.CodecPCMA:
+		case tutk.CodecPCMA, codecOutdoor:
 			if acodec == nil {
 				acodec = &core.Codec{Name: core.CodecPCMA, ClockRate: pkt.SampleRate, Channels: pkt.Channels}
 				tutkAudioCodec = pkt.Codec
@@ -394,7 +403,7 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 			}
 		default:
 			if tutk.IsAudioCodec(pkt.Codec) && acodec == nil {
-				unsupportedAudio = true // e.g. G.726 on Wyze Cam Outdoor: continue with video only
+				unsupportedAudio = true // continue with video only
 			}
 		}
 

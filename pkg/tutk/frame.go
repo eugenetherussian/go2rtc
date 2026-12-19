@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
 )
@@ -39,8 +40,8 @@ const frameInfoSize = 40
 // 5       1     FPS         - Framerate (e.g. 20)
 // 6       1     ResTier     - Video: 1=Low(360P), 4=High(HD/2K) | Audio: 0
 // 7       1     Bitrate     - Video: 30=360P, 100=HD, 200=2K | Audio: 1
-// 8-11    4     Timestamp   - Timestamp (increases ~50000/frame for 20fps video)
-// 12-15   4     SessionID   - Session marker (constant per stream)
+// 8-11    4     Timestamp   - Microseconds of the capture time (increases ~50000/frame for 20fps video)
+// 12-15   4     Seconds     - Seconds of the capture time, Unix time by the camera's clock
 // 16-19   4     PayloadSize - Frame payload size in bytes
 // 20-23   4     FrameNo     - Global frame number
 // 24-35   12    DeviceID    - MAC address (ASCII) - video only
@@ -53,8 +54,8 @@ type FrameInfo struct {
 	FPS         uint8  // 5: Framerate
 	ResTier     uint8  // 6: Resolution tier (1=Low, 4=High)
 	Bitrate     uint8  // 7: Bitrate index (30=360P, 100=HD, 200=2K)
-	Timestamp   uint32 // 8-11: Timestamp
-	SessionID   uint32 // 12-15: Session marker (constant)
+	Timestamp   uint32 // 8-11: Capture time, microseconds
+	Seconds     uint32 // 12-15: Capture time, seconds
 	PayloadSize uint32 // 16-19: Payload size
 	FrameNo     uint32 // 20-23: Frame number
 }
@@ -95,7 +96,7 @@ func ParseFrameInfo(data []byte) *FrameInfo {
 		ResTier:     fi[6],
 		Bitrate:     fi[7],
 		Timestamp:   binary.LittleEndian.Uint32(fi[8:]),
-		SessionID:   binary.LittleEndian.Uint32(fi[12:]),
+		Seconds:     binary.LittleEndian.Uint32(fi[12:]),
 		PayloadSize: binary.LittleEndian.Uint32(fi[16:]),
 		FrameNo:     binary.LittleEndian.Uint32(fi[20:]),
 	}
@@ -220,6 +221,45 @@ type Stats struct {
 	Resent   int // media packets the camera sent again, because they were lost
 	GivenUp  int // media packets that were lost, and not sent again in time
 	Twice    int // media packets that came again, when they weren't needed
+
+	// How much older the last video frame was on arrival than the freshest one
+	// so far. It grows while the camera can't send as fast as it records. Zero
+	// if the camera doesn't tell the time.
+	Behind time.Duration
+}
+
+// clockSet is the oldest time that a camera with a set clock can tell.
+const clockSet = 1577836800 // 2020
+
+// delay follows how far the video is behind. The camera's clock can be wrong, so
+// only changes count.
+type delay struct {
+	started  bool
+	ticking  bool // the seconds have moved
+	unusable bool // they don't
+	seconds  uint32
+	us       uint32
+	freshest time.Duration
+}
+
+func (d *delay) update(now time.Time, seconds, us uint32) time.Duration {
+	if d.started && seconds != d.seconds {
+		d.ticking = true
+	}
+	// The microseconds began again without a new second. This also happens once
+	// when the resolution changes, but by then the seconds have moved.
+	if d.started && !d.ticking && us+tsWrapPeriod/2 < d.us {
+		d.unusable = true
+	}
+	if d.unusable || seconds < clockSet {
+		return 0
+	}
+	age := now.Sub(time.Unix(int64(seconds), int64(us)*1000))
+	if !d.started || age < d.freshest || seconds+1 < d.seconds { // or the clock was set back
+		d.freshest = age
+	}
+	d.started, d.seconds, d.us = true, seconds, us
+	return age - d.freshest
 }
 
 const tsWrapPeriod uint32 = 1000000
@@ -256,6 +296,7 @@ type FrameHandler struct {
 	last    map[byte]uint32 // newest finished frame of each channel
 	statsMu sync.Mutex
 	stats   Stats
+	delay   delay
 	videoTS tsTracker
 	audioTS tsTracker
 	output  chan *Packet
@@ -466,6 +507,7 @@ func (h *FrameHandler) finish(f *videoFrame) bool {
 		return false
 	}
 
+	h.stats.Behind = h.delay.update(time.Now(), fi.Seconds, fi.Timestamp)
 	accumUS := h.videoTS.update(fi.Timestamp)
 	h.queue(&Packet{
 		Channel:    f.channel,
@@ -520,7 +562,7 @@ func (h *FrameHandler) handleAudio(payload []byte, fi *FrameInfo) {
 		fmt.Fprintf(os.Stderr, "  [0-1]codec=0x%02x [2]flags=0x%x(%dHz/%dbit/%dch)\n",
 			fi.CodecID, fi.Flags, sampleRate, bits, channels)
 		fmt.Fprintf(os.Stderr, "  [8-11]ts=%d [12-15]=0x%x rtp_ts=%d\n",
-			fi.Timestamp, fi.SessionID, rtpTS)
+			fi.Timestamp, fi.Seconds, rtpTS)
 		fmt.Fprintf(os.Stderr, "  hex: %s\n", dumpHex(fi))
 	}
 
@@ -577,7 +619,7 @@ func dumpHex(fi *FrameInfo) string {
 	b[6] = fi.ResTier
 	b[7] = fi.Bitrate
 	binary.LittleEndian.PutUint32(b[8:], fi.Timestamp)
-	binary.LittleEndian.PutUint32(b[12:], fi.SessionID)
+	binary.LittleEndian.PutUint32(b[12:], fi.Seconds)
 	binary.LittleEndian.PutUint32(b[16:], fi.PayloadSize)
 	binary.LittleEndian.PutUint32(b[20:], fi.FrameNo)
 	// Bytes 24-39 are DeviceID and Padding (not stored in struct)
