@@ -1,6 +1,7 @@
 package wyze
 
 import (
+	"net/url"
 	"testing"
 	"time"
 
@@ -124,6 +125,23 @@ func TestAdapterWhenVideoComesLate(t *testing.T) {
 		now = now.Add(adaptRaise)
 		if !a.check(now, tutk.Stats{}) || a.bitrate() != want {
 			t.Fatalf("on time again: bitrate %d, want %d", a.bitrate(), want)
+		}
+	}
+}
+
+func TestFixedBitrate(t *testing.T) {
+	a := adapter{fixed: parseBitrate(url.Values{"bitrate": {"60"}})}
+	now := time.Unix(0, 0)
+	for i := 0; i < 10; i++ {
+		now = now.Add(adaptWindow)
+		late := time.Duration(i%2) * 10 * time.Second
+		if a.check(now, tutk.Stats{Behind: late, Broken: i / 3}) || a.bitrate() != 60 {
+			t.Fatal("a fixed bitrate changed:", a.bitrate())
+		}
+	}
+	for in, want := range map[string]uint16{"": 0, "x": 0, "-1": 0, "180": 180, "9999": BitrateMax} {
+		if got := parseBitrate(url.Values{"bitrate": {in}}); got != want {
+			t.Errorf("bitrate %q: %d, want %d", in, got, want)
 		}
 	}
 }

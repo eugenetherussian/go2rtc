@@ -31,6 +31,7 @@ var lastLevels sync.Map
 // comes late, and raises it again once the link has been clean for a while, as
 // Wyze's own clients do.
 type adapter struct {
+	fixed uint16        // the bitrate to stay at, or 0
 	level int           // index into hdBitrates
 	since time.Time     // when the current window began
 	base  tutk.Stats    // what had arrived when it began
@@ -39,11 +40,17 @@ type adapter struct {
 }
 
 func (a *adapter) bitrate() uint16 {
+	if a.fixed != 0 {
+		return a.fixed
+	}
 	return hdBitrates[a.level]
 }
 
 // check returns true when the bitrate changed and the camera should be told.
 func (a *adapter) check(now time.Time, s tutk.Stats) bool {
+	if a.fixed != 0 {
+		return false
+	}
 	if a.since.IsZero() {
 		a.since, a.base = now, s
 		return false

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,7 +32,9 @@ type Producer struct {
 	broken int       // pictures lost so far
 	asked  time.Time // when a full picture was last asked for
 
-	bitrate atomic.Int32 // what the camera was last asked for
+	bitrate  atomic.Int32               // what the camera was last asked for
+	change   atomic.Pointer[url.Values] // a new quality, applied with the next picture
+	floating atomic.Bool                // the bitrate follows what the link can carry
 }
 
 // askAgain is the shortest time between two requests for a full picture.
@@ -43,6 +46,16 @@ const askAgain = time.Second
 func (p *Producer) recover(keyframe bool) {
 	stats := p.client.conn.Stats()
 	now := time.Now()
+	if query := p.change.Swap(nil); query != nil {
+		p.quality = parseQuality(*query)
+		p.client.adapt = adapter{fixed: parseBitrate(*query)}
+		p.floating.Store(p.client.adapt.fixed == 0 && p.quality != FrameSize360P)
+		p.broken, p.asked = stats.Broken, now
+		p.client.AskResolution(p.quality)
+		_, bitrate := p.client.resolution(p.quality)
+		p.bitrate.Store(int32(bitrate))
+		return
+	}
 	lost := stats.Broken > p.broken
 	p.broken = stats.Broken
 	if p.quality != FrameSize360P && p.client.adapt.check(now, stats) {
@@ -57,6 +70,37 @@ func (p *Producer) recover(keyframe bool) {
 		p.asked = now
 		p.client.AskResolution(p.quality)
 	}
+}
+
+// SetQuality changes the quality while the video is running. It takes the same
+// parameters as the URL: subtype and bitrate.
+func (p *Producer) SetQuality(query url.Values) {
+	p.change.Store(&query)
+}
+
+// parseQuality reads the subtype: 0 = HD (default), 1 = SD/360P, 2 = 720P,
+// 3 = 2K, 4 = Floodlight
+func parseQuality(query url.Values) byte {
+	switch s := query.Get("subtype"); s {
+	case "", "hd":
+		return 0
+	case "sd":
+		return FrameSize360P
+	default:
+		return core.ParseByte(s)
+	}
+}
+
+// parseBitrate reads the bitrate to stay at in HD. Without one it's 0: the
+// bitrate then follows what the link can carry.
+func parseBitrate(query url.Values) uint16 {
+	bitrate, _ := strconv.ParseUint(query.Get("bitrate"), 10, 16)
+	return uint16(min(bitrate, uint64(BitrateMax)))
+}
+
+// Floating tells whether the bitrate follows what the link can carry.
+func (p *Producer) Floating() bool {
+	return p.floating.Load()
 }
 
 // Bitrate is what the camera was last asked for.
@@ -95,17 +139,8 @@ func NewProducer(rawURL string) (*Producer, error) {
 	u, _ := url.Parse(rawURL)
 	query := u.Query()
 
-	// 0 = HD (default), 1 = SD/360P, 2 = 720P, 3 = 2K, 4 = Floodlight
-	var quality byte
-	switch s := query.Get("subtype"); s {
-	case "", "hd":
-		quality = 0
-	case "sd":
-		quality = FrameSize360P
-	default:
-		quality = core.ParseByte(s)
-	}
-
+	quality := parseQuality(query)
+	client.adapt.fixed = parseBitrate(query)
 	if level, ok := lastLevels.Load(client.uid + client.mac); ok {
 		client.adapt.level = level.(int)
 	}
@@ -134,6 +169,7 @@ func NewProducer(rawURL string) (*Producer, error) {
 	}
 	_, bitrate := client.resolution(quality)
 	prod.bitrate.Store(int32(bitrate))
+	prod.floating.Store(client.adapt.fixed == 0 && quality != FrameSize360P)
 
 	return prod, nil
 }

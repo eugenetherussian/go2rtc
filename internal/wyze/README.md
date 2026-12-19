@@ -55,6 +55,7 @@ wyze://[IP]?uid=[P2P_ID]&enr=[ENR]&mac=[MAC]&model=[MODEL]&subtype=[hd|sd]&dtls=
 | `model`      | Camera model (e.g., HL_CAM4)                        |
 | `dtls`       | Enable DTLS encryption (default: true)              |
 | `subtype`    | Camera resolution: `hd` or `sd` (default: `hd`)     |
+| `bitrate`    | Fixed HD bitrate in KB/s (default: adapts to the link) |
 | `parent_mac` | Base station MAC, for cameras behind a base station |
 | `parent_enr` | Base station ENR, for cameras behind a base station |
 | `resend`     | `false` turns off asking for lost packets again     |
