@@ -268,13 +268,29 @@ type tsTracker struct {
 	lastRawTS uint32
 	accumUS   uint64
 	firstTS   bool
+	base      uint64    // where it started on the other's timeline
+	at        time.Time // when the last one came
+}
+
+// join starts t where other is now, if other started first. Sound often comes
+// later than the video, and their clocks in the camera can't be compared, so
+// it starts on the video's timeline, at the time it arrives.
+func (t *tsTracker) join(other *tsTracker, now time.Time) {
+	if t.firstTS || !other.firstTS {
+		return
+	}
+	t.base = other.base + other.accumUS
+	if gone := now.Sub(other.at); gone > 0 {
+		t.base += uint64(gone.Microseconds())
+	}
 }
 
 func (t *tsTracker) update(rawTS uint32) uint64 {
+	t.at = time.Now()
 	if !t.firstTS {
 		t.firstTS = true
 		t.lastRawTS = rawTS
-		return 0
+		return t.base
 	}
 
 	var delta uint32
@@ -288,7 +304,7 @@ func (t *tsTracker) update(rawTS uint32) uint64 {
 	t.accumUS += uint64(delta)
 	t.lastRawTS = rawTS
 
-	return t.accumUS
+	return t.base + t.accumUS
 }
 
 type FrameHandler struct {
@@ -508,6 +524,7 @@ func (h *FrameHandler) finish(f *videoFrame) bool {
 	}
 
 	h.stats.Behind = h.delay.update(time.Now(), fi.Seconds, fi.Timestamp)
+	h.videoTS.join(&h.audioTS, time.Now())
 	accumUS := h.videoTS.update(fi.Timestamp)
 	h.queue(&Packet{
 		Channel:    f.channel,
@@ -536,6 +553,7 @@ func (h *FrameHandler) handleAudio(payload []byte, fi *FrameInfo) {
 		channels = fi.Channels()
 	}
 
+	h.audioTS.join(&h.videoTS, time.Now())
 	accumUS := h.audioTS.update(fi.Timestamp)
 	rtpTS := uint32(accumUS * uint64(sampleRate) / 1000000)
 

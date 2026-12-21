@@ -35,6 +35,20 @@ type Producer struct {
 	bitrate  atomic.Int32               // what the camera was last asked for
 	change   atomic.Pointer[url.Values] // a new quality, applied with the next picture
 	floating atomic.Bool                // the bitrate follows what the link can carry
+
+	// OnSound is given every sound packet with its format, which comes from
+	// the packet itself. So it gets sound that started after the tracks were
+	// set, and sound whose format changed. Set it before Start.
+	OnSound func(codec *core.Codec, packet *core.Packet)
+	sound   soundFormat // of the last sound packet
+}
+
+// soundFormat is how a sound packet is encoded.
+type soundFormat struct {
+	id       byte // TUTK codec
+	rate     uint32
+	channels uint8
+	codec    *core.Codec
 }
 
 // askAgain is the shortest time between two requests for a full picture.
@@ -208,50 +222,26 @@ func (p *Producer) Start() error {
 				Payload: annexb.EncodeToAVCC(pkt.Payload),
 			}
 
-		case tutk.CodecPCMU:
-			name = core.CodecPCMU
-			pkt2 = &core.Packet{
-				Header:  rtp.Header{Version: 2, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
-				Payload: pkt.Payload,
+		case tutk.CodecPCMU, tutk.CodecPCMA, codecOutdoor, tutk.CodecOpus, tutk.CodecPCML, tutk.CodecMP3,
+			tutk.CodecAACADTS, tutk.CodecAACAlt, tutk.CodecAACRaw, tutk.CodecAACLATM:
+			if f := p.sound; f.codec == nil || f.id != codecID || f.rate != pkt.SampleRate || f.channels != pkt.Channels {
+				p.sound = soundFormat{codecID, pkt.SampleRate, pkt.Channels, soundCodec(codecID, pkt.SampleRate, pkt.Channels)}
 			}
-
-		case tutk.CodecPCMA, codecOutdoor:
-			name = core.CodecPCMA
-			pkt2 = &core.Packet{
-				Header:  rtp.Header{Version: 2, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
-				Payload: pkt.Payload,
-			}
-
-		case tutk.CodecAACADTS, tutk.CodecAACAlt, tutk.CodecAACRaw, tutk.CodecAACLATM:
-			name = core.CodecAAC
-			payload := pkt.Payload
-			if aac.IsADTS(payload) {
-				payload = payload[aac.ADTSHeaderLen(payload):]
+			codec := p.sound.codec
+			name = codec.Name
+			payload, version := pkt.Payload, uint8(2)
+			if codec.Name == core.CodecAAC {
+				if aac.IsADTS(payload) {
+					payload = payload[aac.ADTSHeaderLen(payload):]
+				}
+				version = aac.RTPPacketVersionAAC
 			}
 			pkt2 = &core.Packet{
-				Header:  rtp.Header{Version: aac.RTPPacketVersionAAC, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
+				Header:  rtp.Header{Version: version, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
 				Payload: payload,
 			}
-
-		case tutk.CodecOpus:
-			name = core.CodecOpus
-			pkt2 = &core.Packet{
-				Header:  rtp.Header{Version: 2, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
-				Payload: pkt.Payload,
-			}
-
-		case tutk.CodecPCML:
-			name = core.CodecPCML
-			pkt2 = &core.Packet{
-				Header:  rtp.Header{Version: 2, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
-				Payload: pkt.Payload,
-			}
-
-		case tutk.CodecMP3:
-			name = core.CodecMP3
-			pkt2 = &core.Packet{
-				Header:  rtp.Header{Version: 2, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
-				Payload: pkt.Payload,
+			if p.OnSound != nil {
+				p.OnSound(codec, pkt2)
 			}
 
 		case tutk.CodecMJPEG:
@@ -274,24 +264,33 @@ func (p *Producer) Start() error {
 	}
 }
 
+// HasSound tells whether the camera has sound, which can still be on its way.
+func (p *Producer) HasSound() bool {
+	return p.client.SupportsAudio()
+}
+
 // codecOutdoor is what Wyze Cam Outdoor calls its sound. The ID stands for G.726
 // in the TUTK SDK, but the sound is PCMA.
 const codecOutdoor = tutk.CodecG726
 
-// sound is how a camera sent its sound.
-type sound struct {
-	codec core.Codec
-	id    byte // TUTK codec
-}
-
-var sounds sync.Map // the last sound of each camera, by UID and MAC
-
-func lastSound(client *Client) (sound, bool) {
-	v, ok := sounds.Load(client.uid + client.mac)
-	if !ok {
-		return sound{}, false
+// soundCodec is the codec of a sound the camera calls id, or nil if it can't
+// be played.
+func soundCodec(id byte, rate uint32, channels uint8) *core.Codec {
+	switch id {
+	case tutk.CodecPCMU:
+		return &core.Codec{Name: core.CodecPCMU, ClockRate: rate, Channels: channels}
+	case tutk.CodecPCMA, codecOutdoor:
+		return &core.Codec{Name: core.CodecPCMA, ClockRate: rate, Channels: channels}
+	case tutk.CodecAACAlt, tutk.CodecAACADTS, tutk.CodecAACRaw, tutk.CodecAACLATM:
+		return aac.ConfigToCodec(aac.EncodeConfig(aac.TypeAACLC, rate, channels, false))
+	case tutk.CodecOpus:
+		return &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
+	case tutk.CodecPCML:
+		return &core.Codec{Name: core.CodecPCML, ClockRate: rate, Channels: channels}
+	case tutk.CodecMP3:
+		return &core.Codec{Name: core.CodecMP3, ClockRate: rate, Channels: channels}
 	}
-	return v.(sound), true
+	return nil
 }
 
 // codecList names codec IDs in order, for an error.
@@ -402,43 +401,17 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 					vcodec = h265.AVCCToCodec(buf)
 				}
 			}
-		case tutk.CodecPCMU:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecPCMU, ClockRate: pkt.SampleRate, Channels: pkt.Channels}
-				tutkAudioCodec = pkt.Codec
-			}
-		case tutk.CodecPCMA, codecOutdoor:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecPCMA, ClockRate: pkt.SampleRate, Channels: pkt.Channels}
-				tutkAudioCodec = pkt.Codec
-			}
-		case tutk.CodecAACAlt, tutk.CodecAACADTS, tutk.CodecAACRaw, tutk.CodecAACLATM:
-			if acodec == nil {
-				config := aac.EncodeConfig(aac.TypeAACLC, pkt.SampleRate, pkt.Channels, false)
-				acodec = aac.ConfigToCodec(config)
-				tutkAudioCodec = pkt.Codec
-			}
-		case tutk.CodecOpus:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
-				tutkAudioCodec = pkt.Codec
-			}
-		case tutk.CodecPCML:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecPCML, ClockRate: pkt.SampleRate, Channels: pkt.Channels}
-				tutkAudioCodec = pkt.Codec
-			}
-		case tutk.CodecMP3:
-			if acodec == nil {
-				acodec = &core.Codec{Name: core.CodecMP3, ClockRate: pkt.SampleRate, Channels: pkt.Channels}
-				tutkAudioCodec = pkt.Codec
-			}
 		case tutk.CodecMJPEG:
 			if vcodec == nil {
 				vcodec = &core.Codec{Name: core.CodecJPEG, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}
 			}
 		default:
-			if tutk.IsAudioCodec(pkt.Codec) && acodec == nil {
+			if acodec != nil {
+				break
+			}
+			if codec := soundCodec(pkt.Codec, pkt.SampleRate, pkt.Channels); codec != nil {
+				acodec, tutkAudioCodec = codec, pkt.Codec
+			} else if tutk.IsAudioCodec(pkt.Codec) {
 				unsupportedAudio = true // continue with video only
 			}
 		}
@@ -450,29 +423,19 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 			}
 		}
 
-		if vcodec != nil && (acodec != nil || unsupportedAudio || !client.SupportsAudio()) {
+		// The video starts with its first full picture. The sound joins it
+		// when it comes: see OnSound.
+		if vcodec != nil {
 			break
-		}
-		// Sound usually comes with the first picture. A camera whose sound
-		// is late or off must not fail for that, so it gets one more second.
-		if vcodec != nil && !hadVideo {
-			if d := time.Now().Add(time.Second); d.Before(deadline) {
-				_ = client.SetDeadline(d)
-			}
 		}
 	}
 
 	_ = client.SetDeadline(time.Time{})
 
-	if acodec != nil {
-		sounds.Store(client.uid+client.mac, sound{*acodec, tutkAudioCodec})
-	} else if !unsupportedAudio && client.SupportsAudio() {
-		// The sound didn't come in time, but it can still come later. Ask for
-		// it again, and expect what the camera sent the last time.
+	if acodec == nil && !unsupportedAudio && client.SupportsAudio() {
+		// The sound didn't come yet. Ask for it again, in case the camera
+		// missed that.
 		client.AskAudio()
-		if last, ok := lastSound(client); ok {
-			acodec, tutkAudioCodec = &last.codec, last.id
-		}
 	}
 
 	medias := []*core.Media{
