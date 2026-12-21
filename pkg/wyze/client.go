@@ -73,6 +73,7 @@ type Client struct {
 
 	authKey string
 	verbose bool
+	sweep   bool // URL sweep=true: find the camera's port by a sweep
 
 	closed  bool
 	closeMu sync.Mutex
@@ -109,6 +110,7 @@ func Dial(rawURL string) (*Client, error) {
 		mac:     query.Get("mac"),
 		model:   query.Get("model"),
 		verbose: query.Get("verbose") == "true",
+		sweep:   query.Get("sweep") == "true",
 
 		parentEnr: query.Get("parent_enr"),
 		parentMac: query.Get("parent_mac"),
@@ -362,7 +364,7 @@ func (c *Client) connect() error {
 		host = host[:idx]
 	}
 
-	conn, err := dtls.DialDTLS(host, port, c.uid, c.authKey, c.dtlsEnr(), c.verbose)
+	conn, err := dtls.DialDTLS(host, port, c.uid, c.authKey, c.dtlsEnr(), c.verbose, c.sweep)
 	if err != nil {
 		return fmt.Errorf("wyze: connect failed: %w", err)
 	}

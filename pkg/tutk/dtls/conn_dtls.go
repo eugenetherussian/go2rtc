@@ -138,7 +138,9 @@ type DTLSConn struct {
 	overflow atomic.Int64 // packets dropped because clientBuf was full
 }
 
-func DialDTLS(host string, port int, uid, authKey, enr string, verbose bool) (*DTLSConn, error) {
+// DialDTLS connects to the camera at host. With sweep and no port, a camera
+// that does not answer on 32761 is swept for its own port (see sweep.go).
+func DialDTLS(host string, port int, uid, authKey, enr string, verbose, sweep bool) (*DTLSConn, error) {
 	udp, err := net.ListenUDP("udp", nil)
 	if err != nil {
 		return nil, err
@@ -149,6 +151,7 @@ func DialDTLS(host string, port int, uid, authKey, enr string, verbose bool) (*D
 	ctx, cancel := context.WithCancel(context.Background())
 	psk := DerivePSK(enr)
 
+	sweep = sweep && port == 0
 	if port == 0 {
 		port = 32761
 	}
@@ -167,7 +170,7 @@ func DialDTLS(host string, port int, uid, authKey, enr string, verbose bool) (*D
 		rxSeqEnd:   0xffff,
 	}
 
-	if err = c.discovery(); err != nil {
+	if err = c.discover(sweep); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
