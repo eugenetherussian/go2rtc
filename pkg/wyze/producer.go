@@ -36,19 +36,15 @@ type Producer struct {
 	change   atomic.Pointer[url.Values] // a new quality, applied with the next picture
 	floating atomic.Bool                // the bitrate follows what the link can carry
 
-	// OnSound is given every sound packet with its format, which comes from
-	// the packet itself. So it gets sound that started after the tracks were
-	// set, and sound whose format changed. Set it before Start.
-	OnSound func(codec *core.Codec, packet *core.Packet)
-	sound   soundFormat // of the last sound packet
-}
+	// OnSound is called when the first sound of the connection comes, if it
+	// has no track: the camera wasn't heard before, or it changed its format.
+	// It gets the format, read from that sound, and returns what to give the
+	// sound to, or nil. Set it before Start.
+	OnSound func(codec *core.Codec) func(packet *core.Packet)
 
-// soundFormat is how a sound packet is encoded.
-type soundFormat struct {
-	id       byte // TUTK codec
-	rate     uint32
-	channels uint8
-	codec    *core.Codec
+	sound   *core.Codec        // of the first sound, nil until it came
+	soundID byte               // its TUTK codec
+	hear    func(*core.Packet) // from OnSound, for sound without a track
 }
 
 // askAgain is the shortest time between two requests for a full picture.
@@ -224,10 +220,17 @@ func (p *Producer) Start() error {
 
 		case tutk.CodecPCMU, tutk.CodecPCMA, codecOutdoor, tutk.CodecOpus, tutk.CodecPCML, tutk.CodecMP3,
 			tutk.CodecAACADTS, tutk.CodecAACAlt, tutk.CodecAACRaw, tutk.CodecAACLATM:
-			if f := p.sound; f.codec == nil || f.id != codecID || f.rate != pkt.SampleRate || f.channels != pkt.Channels {
-				p.sound = soundFormat{codecID, pkt.SampleRate, pkt.Channels, soundCodec(codecID, pkt.SampleRate, pkt.Channels)}
+			if p.sound == nil {
+				p.sound, p.soundID = soundCodec(codecID, pkt.SampleRate, pkt.Channels), codecID
+				sounds.Store(p.client.uid+p.client.mac, sound{*p.sound, codecID})
+				if !p.hasTrack(p.sound) && p.OnSound != nil {
+					p.hear = p.OnSound(p.sound)
+				}
 			}
-			codec := p.sound.codec
+			if codecID != p.soundID {
+				continue // a camera keeps its sound format
+			}
+			codec := p.sound
 			name = codec.Name
 			payload, version := pkt.Payload, uint8(2)
 			if codec.Name == core.CodecAAC {
@@ -240,8 +243,9 @@ func (p *Producer) Start() error {
 				Header:  rtp.Header{Version: version, Marker: true, SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
 				Payload: payload,
 			}
-			if p.OnSound != nil {
-				p.OnSound(codec, pkt2)
+			if p.hear != nil {
+				p.hear(pkt2)
+				continue // the track has another format
 			}
 
 		case tutk.CodecMJPEG:
@@ -264,6 +268,18 @@ func (p *Producer) Start() error {
 	}
 }
 
+// hasTrack tells whether the sound's track has its format.
+func (p *Producer) hasTrack(codec *core.Codec) bool {
+	for _, media := range p.Medias {
+		if media.Kind == core.KindAudio && media.Direction == core.DirectionRecvonly && len(media.Codecs) > 0 {
+			have := media.Codecs[0]
+			return have.Name == codec.Name && have.ClockRate == codec.ClockRate &&
+				have.Channels == codec.Channels && have.FmtpLine == codec.FmtpLine
+		}
+	}
+	return false
+}
+
 // HasSound tells whether the camera has sound, which can still be on its way.
 func (p *Producer) HasSound() bool {
 	return p.client.SupportsAudio()
@@ -272,6 +288,23 @@ func (p *Producer) HasSound() bool {
 // codecOutdoor is what Wyze Cam Outdoor calls its sound. The ID stands for G.726
 // in the TUTK SDK, but the sound is PCMA.
 const codecOutdoor = tutk.CodecG726
+
+// sound is how a camera sent its sound.
+type sound struct {
+	codec core.Codec
+	id    byte // TUTK codec
+}
+
+// sounds has the sound of each camera's last connection, by UID and MAC.
+var sounds sync.Map
+
+func lastSound(client *Client) (sound, bool) {
+	v, ok := sounds.Load(client.uid + client.mac)
+	if !ok {
+		return sound{}, false
+	}
+	return v.(sound), true
+}
 
 // soundCodec is the codec of a sound the camera calls id, or nil if it can't
 // be played.
@@ -423,8 +456,8 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 			}
 		}
 
-		// The video starts with its first full picture. The sound joins it
-		// when it comes: see OnSound.
+		// The video starts with its first full picture, without waiting for
+		// the sound: its track has the format of the camera's last sound.
 		if vcodec != nil {
 			break
 		}
@@ -432,10 +465,15 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 
 	_ = client.SetDeadline(time.Time{})
 
-	if acodec == nil && !unsupportedAudio && client.SupportsAudio() {
+	if acodec != nil {
+		sounds.Store(client.uid+client.mac, sound{*acodec, tutkAudioCodec})
+	} else if !unsupportedAudio && client.SupportsAudio() {
 		// The sound didn't come yet. Ask for it again, in case the camera
-		// missed that.
+		// missed that, and expect it as the camera sent it the last time.
 		client.AskAudio()
+		if last, ok := lastSound(client); ok {
+			acodec, tutkAudioCodec = &last.codec, last.id
+		}
 	}
 
 	medias := []*core.Media{
