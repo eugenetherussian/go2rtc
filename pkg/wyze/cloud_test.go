@@ -2,6 +2,9 @@ package wyze
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -56,4 +59,48 @@ func TestCamerasFromDevicesWithoutIP(t *testing.T) {
 	require.Len(t, cameras, 1)
 	require.Equal(t, "192.168.1.20", cameras[0].IP)
 	require.Equal(t, "baseENR012345678", cameras[0].ParentENR) // from the base station itself
+}
+
+type roundTrip func(path string, body map[string]any) string
+
+func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body map[string]any
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		return nil, err
+	}
+	answer := f(req.URL.Path, body)
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Request: req, Body: io.NopCloser(strings.NewReader(answer))}, nil
+}
+
+func TestRefreshTokens(t *testing.T) {
+	c := NewCloudFromTokens(Tokens{Access: "old", Refresh: "refresh1"})
+	c.client.Transport = roundTrip(func(path string, body map[string]any) string {
+		switch {
+		case path == "/app/user/refresh_token" && body["refresh_token"] == "refresh1":
+			return `{"code":"1","data":{"access_token":"new","refresh_token":"refresh2"}}`
+		case path == "/app/user/refresh_token":
+			return `{"code":"2002","msg":"RefreshTokenError"}`
+		case body["access_token"] == "new":
+			return `{"code":"1","data":{"device_list":[]}}`
+		}
+		return `{"code":"2001","msg":"AccessTokenError"}`
+	})
+	_, err := c.GetCameraList()
+	require.ErrorIs(t, err, ErrTokenRejected)
+	require.NoError(t, c.Refresh())
+	require.Equal(t, Tokens{Access: "new", Refresh: "refresh2"}, c.Tokens())
+	_, err = c.GetCameraList()
+	require.NoError(t, err)
+	require.ErrorIs(t, c.Refresh(), ErrTokenRejected)
+	require.Equal(t, "new", c.Tokens().Access) // a failed try changes nothing
+}
+
+func TestEmptyAnswer(t *testing.T) {
+	c := NewCloudFromTokens(Tokens{Access: "a", Refresh: "r"})
+	c.client.Transport = roundTrip(func(string, map[string]any) string { return "" })
+	_, err := c.GetCameraList()
+	for _, err := range []error{err, c.Refresh(), c.Login("me", "secret")} {
+		require.ErrorIs(t, err, ErrNoAnswer)
+		require.ErrorContains(t, err, "HTTP 200")
+	}
 }

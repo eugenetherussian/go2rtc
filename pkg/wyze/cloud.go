@@ -22,12 +22,34 @@ const (
 )
 
 type Cloud struct {
-	client      *http.Client
-	apiKey      string
-	keyID       string
-	accessToken string
-	phoneID     string
-	cameras     []*Camera
+	client  *http.Client
+	apiKey  string
+	keyID   string
+	tokens  Tokens
+	phoneID string
+	cameras []*Camera
+}
+
+// Tokens are what a login returns. With them, the account can be used later
+// without the password.
+type Tokens struct {
+	Access  string `json:"access"`
+	Refresh string `json:"refresh"` // renews both tokens, see Cloud.Refresh
+}
+
+// ErrTokenRejected means that a token has expired or is no longer valid.
+var ErrTokenRejected = errors.New("wyze: token rejected")
+
+// ErrNoAnswer means that Wyze's servers refused a request without saying why. The
+// same request often works a few seconds later.
+var ErrNoAnswer = errors.New("wyze: empty answer")
+
+func readBody(resp *http.Response) ([]byte, error) {
+	body, err := io.ReadAll(resp.Body)
+	if err == nil && len(body) == 0 {
+		err = fmt.Errorf("%w (HTTP %d)", ErrNoAnswer, resp.StatusCode)
+	}
+	return body, err
 }
 
 type Camera struct {
@@ -101,6 +123,80 @@ func NewCloud(apiKey, keyID string) *Cloud {
 	}
 }
 
+// NewCloudFromTokens continues an earlier login.
+func NewCloudFromTokens(tokens Tokens) *Cloud {
+	c := NewCloud("", "")
+	c.tokens = tokens
+	return c
+}
+
+func (c *Cloud) Tokens() Tokens { return c.tokens }
+
+// Refresh replaces both tokens. The old ones may stop working.
+func (c *Cloud) Refresh() error {
+	jsonData, _ := json.Marshal(map[string]any{
+		"refresh_token":     c.tokens.Refresh,
+		"phone_id":          c.phoneID,
+		"app_name":          appName,
+		"app_ver":           appName + "___" + appVersion,
+		"app_version":       appVersion,
+		"phone_system_type": 1,
+		"sc":                "9f275790cab94a72bd206c8876429f3c",
+		"sv":                "9d74946e652647e9b6c9d59326aef104",
+		"ts":                time.Now().UnixMilli(),
+	})
+	req, err := http.NewRequest("POST", baseURLAPI+"/app/user/refresh_token", strings.NewReader(string(jsonData)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := readBody(resp)
+	if err != nil {
+		return err
+	}
+
+	var result struct {
+		Code string `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		} `json:"data"`
+	}
+	if err = json.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("wyze: failed to parse token response: %w", err)
+	}
+	if err = codeError(result.Code, result.Msg); err != nil {
+		return err
+	}
+	if result.Data.AccessToken == "" {
+		return errors.New("wyze: no access token in response")
+	}
+	c.tokens.Access = result.Data.AccessToken
+	if result.Data.RefreshToken != "" {
+		c.tokens.Refresh = result.Data.RefreshToken
+	}
+	return nil
+}
+
+// codeError is the error for an answer's code, or nil.
+func codeError(code, msg string) error {
+	switch code {
+	case "1":
+		return nil
+	case "2001", "2002": // access token, refresh token
+		return fmt.Errorf("%w: %s - %s", ErrTokenRejected, code, msg)
+	}
+	return fmt.Errorf("wyze: API error: %s - %s", code, msg)
+}
+
 func (c *Cloud) Login(email, password string) error {
 	payload := map[string]string{
 		"email":    strings.TrimSpace(email),
@@ -125,7 +221,7 @@ func (c *Cloud) Login(email, password string) error {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBody(resp)
 	if err != nil {
 		return err
 	}
@@ -153,14 +249,14 @@ func (c *Cloud) Login(email, password string) error {
 		return errors.New("wyze: no access token in response")
 	}
 
-	c.accessToken = result.AccessToken
+	c.tokens = Tokens{Access: result.AccessToken, Refresh: result.RefreshToken}
 
 	return nil
 }
 
 func (c *Cloud) GetCameraList() ([]*Camera, error) {
 	payload := map[string]any{
-		"access_token":      c.accessToken,
+		"access_token":      c.tokens.Access,
 		"phone_id":          c.phoneID,
 		"app_name":          appName,
 		"app_ver":           appName + "___" + appVersion,
@@ -185,7 +281,7 @@ func (c *Cloud) GetCameraList() ([]*Camera, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBody(resp)
 	if err != nil {
 		return nil, err
 	}
@@ -195,8 +291,8 @@ func (c *Cloud) GetCameraList() ([]*Camera, error) {
 		return nil, fmt.Errorf("wyze: failed to parse device list: %w", err)
 	}
 
-	if result.Code != "1" {
-		return nil, fmt.Errorf("wyze: API error: %s - %s", result.Code, result.Msg)
+	if err := codeError(result.Code, result.Msg); err != nil {
+		return nil, err
 	}
 
 	c.cameras = camerasFromDevices(result.Data.DeviceList)
@@ -269,7 +365,7 @@ func (c *Cloud) GetCamera(id string) (*Camera, error) {
 
 func (c *Cloud) GetP2PInfo(mac string) (map[string]any, error) {
 	payload := map[string]any{
-		"access_token":      c.accessToken,
+		"access_token":      c.tokens.Access,
 		"phone_id":          c.phoneID,
 		"device_mac":        mac,
 		"app_name":          appName,
@@ -295,7 +391,7 @@ func (c *Cloud) GetP2PInfo(mac string) (map[string]any, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBody(resp)
 	if err != nil {
 		return nil, err
 	}
