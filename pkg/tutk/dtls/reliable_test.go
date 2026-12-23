@@ -138,7 +138,7 @@ func TestReliableMediaGivesUpALatePacket(t *testing.T) {
 	require.Equal(t, "third", string(packets[0][28:]))
 	require.Equal(t, "fifth", string(packets[2][28:]))
 	require.Equal(t, 1, r.skipped)
-	require.True(t, r.gapSince.IsZero())
+	require.Empty(t, r.missing)
 
 	// It came after all: too late, and not passed on twice.
 	packets, _, _, err = r.handle(wrappedMedia(1, 6, 4, "late"), now.Add(mediaTimeout))
@@ -277,4 +277,59 @@ func TestReliableMediaGivesUpWithoutNewPackets(t *testing.T) {
 	require.Len(t, packets, 2) // the one freed by the ACK comes first
 	require.Equal(t, "video", string(packets[0][28:]))
 	require.Equal(t, "next", string(packets[1][28:]))
+}
+
+// Packets that were lost together are given up together. When each gap waited
+// its own second after the one before, a burst of losses stopped the video for
+// longer than the connection waits, and it was closed.
+func TestReliableMediaGivesUpManyGapsAtOnce(t *testing.T) {
+	now := time.Now()
+	var r reliableMedia
+	r.enable()
+	for seq := uint16(0); seq <= 40; seq += 2 { // every other one is lost
+		_, _, _, err := r.handle(wrappedMedia(seq, 5, 0, "video"), now)
+		require.NoError(t, err)
+	}
+	// One more is lost later, and gets its own time.
+	later := now.Add(mediaTimeout / 2)
+	_, _, _, err := r.handle(wrappedMedia(42, 5, 0, "video"), later)
+	require.NoError(t, err)
+
+	packets, _, _, err := r.handle(wrappedMedia(43, 5, 0, "video"), now.Add(mediaTimeout))
+	require.NoError(t, err)
+	require.Len(t, packets, 20) // 2 to 40
+	_, givenUp, _ := r.counts()
+	require.Equal(t, 20, givenUp)
+	ack, err := r.ack(now.Add(mediaTimeout))
+	require.NoError(t, err)
+	require.Equal(t, uint16(1), binary.LittleEndian.Uint16(ack[14:])) // 41 is still asked for
+
+	packets, _, _, err = r.handle(wrappedMedia(41, 6, 4, "resent"), later.Add(mediaTimeout/2))
+	require.NoError(t, err)
+	require.Len(t, packets, 3) // and it came: 41, 42, 43
+}
+
+// On a slow link, resent packets come late, one after another. While they do,
+// the rest is waited for, however old it is.
+func TestReliableMediaWaitsWhileGapsAreFilled(t *testing.T) {
+	now := time.Now()
+	var r reliableMedia
+	r.enable()
+	for _, seq := range []uint16{0, 2, 4, 6} { // 1, 3 and 5 are lost
+		_, _, _, err := r.handle(wrappedMedia(seq, 5, 0, "video"), now)
+		require.NoError(t, err)
+	}
+	for i, seq := range []uint16{1, 3} {
+		now = now.Add(mediaTimeout * 9 / 10)
+		packets, _, _, err := r.handle(wrappedMedia(seq, 6, 4, "resent"), now)
+		require.NoError(t, err)
+		require.Len(t, packets, 2, i)
+	}
+	_, givenUp, _ := r.counts()
+	require.Zero(t, givenUp)
+
+	_, err := r.ack(now.Add(mediaTimeout)) // 5 doesn't come
+	require.NoError(t, err)
+	_, givenUp, _ = r.counts()
+	require.Equal(t, 1, givenUp)
 }

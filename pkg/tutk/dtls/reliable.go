@@ -23,7 +23,8 @@ type reliableMedia struct {
 	pending                                 map[uint16][]byte
 	next, highest, ackBase, ioSeq, ackCount uint16
 	started                                 bool
-	gapSince                                time.Time
+	missing                                 map[uint16]time.Time // since when, for each packet that hasn't come
+	moved                                   time.Time            // when next last went on
 	statsSeq, statsCount                    uint16
 	resent                                  int      // packets on the resend channels
 	skipped                                 int      // packets given up
@@ -36,6 +37,7 @@ func (r *reliableMedia) enable() {
 	defer r.mu.Unlock()
 	r.enabled = true
 	r.pending = make(map[uint16][]byte)
+	r.missing = make(map[uint16]time.Time)
 	r.highest, r.ackBase, r.ioSeq = 0xffff, 0xffff, 0xffff
 }
 
@@ -135,46 +137,45 @@ func (r *reliableMedia) handle(data []byte, now time.Time) (packets [][]byte, st
 		packet[8]--
 	}
 	r.pending[seq] = packet
+	delete(r.missing, seq)
 	if !r.started || int16(seq-r.highest) > 0 {
+		for lost := r.highest + 1; lost != seq; lost++ {
+			if int16(lost-r.next) >= 0 {
+				r.missing[lost] = now
+			}
+		}
 		r.highest = seq
 		r.started = true
 	}
-	previous := r.next
-	packets = append(packets, r.drain()...)
-	if previous == r.next {
-		packets = append(packets, r.giveUp(now)...)
+	if ordered := r.drain(); len(ordered) > 0 || r.moved.IsZero() {
+		packets, r.moved = append(packets, ordered...), now
 	}
-	if len(r.pending) == 0 {
-		r.gapSince = time.Time{}
-	} else if r.gapSince.IsZero() || previous != r.next {
-		r.gapSince = now
-	}
+	packets = append(packets, r.giveUp(now)...)
 	return
 }
 
-// giveUp skips a gap that the camera didn't fill in time, on a bad link or
-// because its buffer moved on, and returns the packets after it. Ending the
-// connection instead would lose much more. It must also be done when no
-// packets come: the camera keeps what isn't ACKed, and stops sending when its
-// buffer is full.
-func (r *reliableMedia) giveUp(now time.Time) [][]byte {
-	if len(r.pending) == 0 || r.gapSince.IsZero() || now.Sub(r.gapSince) < mediaTimeout {
-		return nil
+// giveUp skips the packets that the camera didn't resend in time, on a bad link
+// or because its buffer moved on, and returns the packets after them. Ending the
+// connection instead would lose much more. It must also be done when no packets
+// come: the camera keeps what isn't ACKed, and stops sending when its buffer is
+// full.
+//
+// While missing packets still come, the rest is waited for: on a slow link they
+// come late. Once none came in time, all that are as old are given up together.
+// If each waited its own time after the one before, a burst of losses would stop
+// the video for longer than the connection waits.
+func (r *reliableMedia) giveUp(now time.Time) (packets [][]byte) {
+	if now.Sub(r.moved) < mediaTimeout {
+		return
 	}
-	var oldest uint16
-	first := true
-	for seq := range r.pending {
-		if first || int16(seq-oldest) < 0 {
-			oldest, first = seq, false
+	for {
+		since, lost := r.missing[r.next]
+		if !lost || now.Sub(since) < mediaTimeout {
+			return
 		}
+		packets = append(packets, r.skipTo(r.next+1)...)
+		packets = append(packets, r.drain()...)
 	}
-	packets := append(r.skipTo(oldest), r.drain()...)
-	if len(r.pending) == 0 {
-		r.gapSince = time.Time{}
-	} else {
-		r.gapSince = now // the next gap gets its own time
-	}
-	return packets
 }
 
 // drain returns the packets that are next in order.
@@ -198,6 +199,7 @@ func (r *reliableMedia) skipTo(seq uint16) (packets [][]byte) {
 			packets = append(packets, packet)
 			delete(r.pending, r.next)
 		} else {
+			delete(r.missing, r.next)
 			r.skipped++
 		}
 		r.next++

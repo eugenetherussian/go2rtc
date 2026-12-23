@@ -403,7 +403,9 @@ func probe(client *Client, quality byte) ([]*core.Media, []*tutk.Packet, error) 
 				if videoPackets == 0 {
 					return nil, nil, fmt.Errorf("wyze: probe: no video in %s", wait)
 				}
-				return nil, nil, fmt.Errorf("wyze: probe: no full picture in %s, %d other pictures came", wait, videoPackets)
+				stats := client.conn.Stats()
+				return nil, nil, fmt.Errorf("wyze: probe: no full picture in %s, %d other pictures came, %d incomplete, packets: %d came, %d missing, %d sent again",
+					wait, videoPackets, stats.Broken, stats.Packets, stats.Missing, stats.Resent)
 			}
 			return nil, nil, fmt.Errorf("wyze: probe: %w", err)
 		}

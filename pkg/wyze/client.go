@@ -115,7 +115,7 @@ func Dial(rawURL string) (*Client, error) {
 		parentEnr: query.Get("parent_enr"),
 		parentMac: query.Get("parent_mac"),
 
-		resend: wantResend(query.Get("resend"), query.Get("model")),
+		resend: query.Get("resend") != "false",
 	}
 
 	c.authKey = string(dtls.CalculateAuthKey(c.dtlsEnr(), c.dtlsMac()))
@@ -601,24 +601,6 @@ func (c *Client) parseK10003(data []byte) (*AuthResponse, error) {
 	}
 
 	return &AuthResponse{}, nil
-}
-
-// wantResend tells whether to ask the camera to resend lost packets: what the
-// resend parameter says, else whether the model handles it well.
-func wantResend(param, model string) bool {
-	switch param {
-	case "true":
-		return true
-	case "false":
-		return false
-	}
-	switch model {
-	case "HL_DB2":
-		// Video Doorbell v2 resends more packets than it sends at first, and
-		// many twice, then stops sending after a few pictures.
-		return false
-	}
-	return true
 }
 
 func (c *Client) useDoorbellResolution() bool {

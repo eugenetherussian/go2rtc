@@ -82,22 +82,6 @@ func TestAdapterWaitsForAWholeWindow(t *testing.T) {
 	}
 }
 
-func TestWantResend(t *testing.T) {
-	for _, tc := range []struct {
-		param, model string
-		want         bool
-	}{
-		{"", "HL_PAN3", true},
-		{"", "HL_DB2", false},
-		{"true", "HL_DB2", true},
-		{"false", "HL_PAN3", false},
-	} {
-		if got := wantResend(tc.param, tc.model); got != tc.want {
-			t.Errorf("wantResend(%q, %q) = %v, want %v", tc.param, tc.model, got, tc.want)
-		}
-	}
-}
-
 func TestAdapterWhenVideoComesLate(t *testing.T) {
 	var a adapter
 	now := time.Unix(0, 0)
