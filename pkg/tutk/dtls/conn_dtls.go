@@ -622,7 +622,9 @@ func (c *DTLSConn) SetDeadline(t time.Time) error {
 	} else {
 		c.recvDeadline.Store(t.UnixNano())
 	}
-	return c.conn.SetDeadline(t)
+	// Reading from the socket is up to reader, which must notice soon when the
+	// connection is closed. A later read deadline would keep it, and Close, waiting.
+	return c.conn.SetWriteDeadline(t)
 }
 
 func (c *DTLSConn) Close() error {

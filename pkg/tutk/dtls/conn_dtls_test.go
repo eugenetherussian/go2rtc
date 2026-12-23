@@ -343,3 +343,23 @@ func TestCalculateAuthKey(t *testing.T) {
 		t.Fatalf("auth key %q contains +, / or =", k1)
 	}
 }
+
+// The deadline for frames must not keep the socket's reader, and Close, waiting
+// for a camera that has gone silent.
+func TestCloseDoesNotWaitForDeadline(t *testing.T) {
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &DTLSConn{conn: udp, addr: udp.LocalAddr().(*net.UDPAddr), ctx: ctx, cancel: cancel}
+	c.wg.Add(1)
+	go c.reader()
+	time.Sleep(20 * time.Millisecond) // the reader waits for a packet now
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	begin := time.Now()
+	_ = c.Close()
+	if took := time.Since(begin); took > time.Second {
+		t.Error("closing took", took)
+	}
+}
