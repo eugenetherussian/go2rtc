@@ -32,6 +32,9 @@ var (
 	sweepBackoff = 10 * time.Minute
 )
 
+// lanPort is where most cameras answer the LAN search.
+const lanPort = 32761
+
 // sweepFn is sweepPorts; tests replace it.
 var sweepFn = sweepPorts
 
@@ -136,7 +139,8 @@ func findPort(key string, ip net.IP, probes [][]byte, verbose bool) (int, error)
 // sweepPorts sends probes to every port of ip in [lo, hi) until a
 // discovery reply comes back or budget runs out. Replies arrive on the one
 // wildcard socket whatever port they come from, and unread ones stay
-// queued, so a late reply is read in a later window.
+// queued, so a late reply is read in a later window. Every burst also tries
+// lanPort, so a camera that was only gone for a moment is found at once.
 func sweepPorts(ip net.IP, probes [][]byte, lo, hi int, budget time.Duration) (int, error) {
 	udp, err := net.ListenUDP("udp", nil)
 	if err != nil {
@@ -144,15 +148,20 @@ func sweepPorts(ip net.IP, probes [][]byte, lo, hi int, budget time.Duration) (i
 	}
 	defer udp.Close()
 
+	send := func(port int) {
+		to := &net.UDPAddr{IP: ip, Port: port}
+		for _, b := range probes {
+			_, _ = udp.WriteToUDP(b, to)
+		}
+	}
+
 	buf := make([]byte, 2048)
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
 		for p := lo; p < hi && time.Now().Before(deadline); p += sweepBurst {
+			send(lanPort)
 			for q := p; q < min(p+sweepBurst, hi); q++ {
-				to := &net.UDPAddr{IP: ip, Port: q}
-				for _, b := range probes {
-					_, _ = udp.WriteToUDP(b, to)
-				}
+				send(q)
 			}
 			if port, ok := readDiscoReply(udp, buf, ip, time.Now().Add(sweepWindow)); ok {
 				return port, nil
@@ -194,6 +203,7 @@ func isDiscoReply(b []byte) bool {
 
 // discover runs discovery at c.addr. With sweep, it first tries the port a
 // sweep found before, and sweeps for the port when c.addr does not answer.
+// A camera that answers but starts no session is at the right port already.
 func (c *DTLSConn) discover(sweep bool) error {
 	if !sweep {
 		return c.discovery()
@@ -202,15 +212,15 @@ func (c *DTLSConn) discover(sweep bool) error {
 	lan := c.addr.Port
 	if port := knownPort(key); port != 0 {
 		c.addr.Port = port
-		if c.discovery() == nil {
-			return nil
+		if err := c.discovery(); err == nil || errors.Is(err, errNoSession) {
+			return err
 		}
 		forgetPort(key, port)
 		c.addr.Port = lan
 	}
 	err := c.discovery()
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, errNoSession) {
+		return err
 	}
 	probes := [][]byte{tutk.TransCodeBlob(c.msgDisco(1)), c.msgDiscoCC51(0, 0, false)}
 	port, serr := findPort(key, c.addr.IP, probes, c.verbose)
@@ -218,7 +228,7 @@ func (c *DTLSConn) discover(sweep bool) error {
 		return fmt.Errorf("%w; %w", err, serr)
 	}
 	c.addr.Port = port
-	if err = c.discovery(); err != nil {
+	if err = c.discovery(); err != nil && !errors.Is(err, errNoSession) {
 		failPort(key, port)
 	}
 	return err

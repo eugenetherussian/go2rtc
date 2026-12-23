@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -153,7 +154,7 @@ func DialDTLS(host string, port int, uid, authKey, enr string, verbose, sweep bo
 
 	sweep = sweep && port == 0
 	if port == 0 {
-		port = 32761
+		port = lanPort
 	}
 
 	c := &DTLSConn{
@@ -742,13 +743,26 @@ func (c *DTLSConn) discovery() error {
 	return fmt.Errorf("discovery timeout")
 }
 
+// errNoSession means that the camera answered discovery, so its address and port
+// are right, but it didn't start a session. A camera whose key has changed does
+// this every time. Bad Wi-Fi can also cause it.
+var errNoSession = errors.New("camera answered, but didn't start a session")
+
+func sessionError(err error) error {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return errNoSession
+	}
+	return err
+}
+
 func (c *DTLSConn) discoDone() error {
 	c.Write(c.msgDisco(2))
 	time.Sleep(100 * time.Millisecond)
 	_, err := c.WriteAndWait(c.msgSession(), func(res []byte) bool {
 		return len(res) >= 16 && binary.LittleEndian.Uint16(res[8:]) == cmdSessionRes
 	})
-	return err
+	return sessionError(err)
 }
 
 func (c *DTLSConn) discoDoneCC51() error {
@@ -761,7 +775,7 @@ func (c *DTLSConn) discoDoneCC51() error {
 		seq := binary.LittleEndian.Uint16(res[12:])
 		return cmd == cmdDiscoCC51 && dir == 0xFFFF && seq == 3
 	})
-	return err
+	return sessionError(err)
 }
 
 func (c *DTLSConn) connect() error {

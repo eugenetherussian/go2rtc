@@ -3,6 +3,7 @@ package dtls
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,30 @@ func TestSweepPortsFindsCameraPort(t *testing.T) {
 	}
 	if got != want {
 		t.Errorf("port = %d, want %d", got, want)
+	}
+}
+
+// A camera that was only gone for a moment answers on the usual port, whichever
+// ports the sweep is at.
+func TestSweepAlsoTriesTheUsualPort(t *testing.T) {
+	cam, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: lanPort})
+	if err != nil {
+		t.Skip(err) // the port is taken on this machine
+	}
+	defer cam.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_, from, err := cam.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = cam.WriteToUDP(discoReply(), from)
+		}
+	}()
+	got, err := sweepPorts(net.IPv4(127, 0, 0, 1), [][]byte{[]byte("probe")}, 1024, 1030, time.Second)
+	if err != nil || got != lanPort {
+		t.Errorf("port = %d, %v, want %d", got, err, lanPort)
 	}
 }
 
@@ -209,5 +234,65 @@ func TestDiscoverSweepsThenReusesPort(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("second dial took %s", d)
+	}
+}
+
+// A camera that answers discovery but starts no session, as with an old key, is
+// at the right port, so no sweep is needed.
+func TestDiscoverDoesNotSweepForACameraThatAnswers(t *testing.T) {
+	prev := sweepFn
+	sweepFn = func(net.IP, [][]byte, int, int, time.Duration) (int, error) {
+		t.Error("swept")
+		return 0, errors.New("nothing")
+	}
+	t.Cleanup(func() { sweepFn = prev })
+
+	cc51 := make([]byte, packetSizeCC51)
+	copy(cc51, magicCC51)
+	binary.LittleEndian.PutUint16(cc51[4:], cmdDiscoCC51)
+	for name, reply := range map[string][]byte{"iotc": discoReply(), "cc51": cc51} {
+		for _, known := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s known=%v", name, known), func(t *testing.T) {
+				t.Parallel()
+				cam, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { cam.Close() })
+				go func() {
+					buf := make([]byte, 2048)
+					for {
+						_, from, err := cam.ReadFromUDP(buf)
+						if err != nil {
+							return
+						}
+						_, _ = cam.WriteToUDP(reply, from)
+					}
+				}()
+				addr := cam.LocalAddr().(*net.UDPAddr)
+				udp, err := net.ListenUDP("udp", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { udp.Close() })
+
+				c := &DTLSConn{conn: udp, addr: &net.UDPAddr{IP: addr.IP, Port: addr.Port}, uid: "UIDNOSESSION" + t.Name()}
+				key := sweepKey(addr.IP, c.uid)
+				want := 0
+				if known {
+					want = addr.Port
+					c.addr.Port = deadPort(t)
+					sweepMu.Lock()
+					sweeps[key] = &sweepState{port: want}
+					sweepMu.Unlock()
+				}
+				if err := c.discover(true); !errors.Is(err, errNoSession) {
+					t.Errorf("err = %v, want errNoSession", err)
+				}
+				if got := knownPort(key); got != want {
+					t.Errorf("known port = %d, want %d", got, want)
+				}
+			})
+		}
 	}
 }
