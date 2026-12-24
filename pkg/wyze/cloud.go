@@ -1,6 +1,7 @@
 package wyze
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,6 +69,10 @@ type Camera struct {
 	// Set for cameras behind a base station (e.g. Wyze Cam Outdoor). IP is then the base station's.
 	ParentMAC string `json:"parent_mac,omitempty"`
 	ParentENR string `json:"parent_enr,omitempty"`
+
+	// Raw is everything Wyze lists about the camera, keys included. What there is
+	// depends on the model, for example the battery level in device_params.
+	Raw json.RawMessage `json:"-"`
 }
 
 type deviceListResponse struct {
@@ -89,6 +95,17 @@ type deviceInfo struct {
 
 	ParentDeviceMAC string `json:"parent_device_mac"`
 	ParentDeviceENR string `json:"parent_device_enr"`
+
+	raw json.RawMessage
+}
+
+func (d *deviceInfo) UnmarshalJSON(b []byte) error {
+	type plain deviceInfo // without this method
+	if err := json.Unmarshal(b, (*plain)(d)); err != nil {
+		return err
+	}
+	d.raw = bytes.Clone(b)
+	return nil
 }
 
 type deviceParams struct {
@@ -322,6 +339,7 @@ func camerasFromDevices(devices []deviceInfo) []*Camera {
 			DTLS:         dev.DeviceParams.DTLS,
 			FirmwareVer:  dev.FirmwareVer,
 			IsOnline:     dev.ConnState == 1,
+			Raw:          dev.raw,
 		}
 
 		// A camera behind a base station (e.g. Wyze Cam Outdoor) is on the base's own Wi-Fi.
@@ -406,6 +424,71 @@ func (c *Cloud) GetP2PInfo(mac string) (map[string]any, error) {
 	}
 
 	return result.Data, nil
+}
+
+// Property is a value that Wyze's servers keep about a device. ID is, for example,
+// P1013 for the Wi-Fi signal in percent. Which there are depends on the model.
+type Property struct {
+	ID    string
+	Value string
+	Time  time.Time // when the device reported it; zero if unknown
+}
+
+// Properties asks Wyze's servers, not the camera, so it doesn't wake one with a
+// battery. The values can be weeks old.
+func (c *Cloud) Properties(mac, model string) ([]Property, error) {
+	jsonData, _ := json.Marshal(map[string]any{
+		"access_token":      c.tokens.Access,
+		"phone_id":          c.phoneID,
+		"device_mac":        mac,
+		"device_model":      model,
+		"target_pid_list":   []string{}, // all
+		"app_name":          appName,
+		"app_ver":           appName + "___" + appVersion,
+		"app_version":       appVersion,
+		"phone_system_type": 1,
+		"sc":                "9f275790cab94a72bd206c8876429f3c",
+		"sv":                "1df2807c63254e16a06213323fe8dec8",
+		"ts":                time.Now().UnixMilli(),
+	})
+	resp, err := c.client.Post(baseURLAPI+"/app/v2/device/get_property_list", "application/json", bytes.NewReader(jsonData))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := readBody(resp)
+	if err != nil {
+		return nil, err
+	}
+
+	var result struct {
+		Code string `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			List []struct {
+				ID    string          `json:"pid"`
+				Value json.RawMessage `json:"value"`
+				Time  json.RawMessage `json:"ts"` // in ms
+			} `json:"property_list"`
+		} `json:"data"`
+	}
+	if err = json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("wyze: failed to parse properties: %w", err)
+	}
+	if err = codeError(result.Code, result.Msg); err != nil {
+		return nil, err
+	}
+
+	var list []Property
+	for _, item := range result.Data.List {
+		p := Property{ID: item.ID, Value: strings.Trim(string(item.Value), `"`)}
+		if ms, _ := strconv.ParseInt(strings.Trim(string(item.Time), `"`), 10, 64); ms > 0 {
+			p.Time = time.UnixMilli(ms)
+		}
+		list = append(list, p)
+	}
+	return list, nil
 }
 
 type apiError struct {

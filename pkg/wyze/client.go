@@ -81,6 +81,8 @@ type Client struct {
 	hasAudio    bool
 	hasIntercom bool
 
+	info map[string]any // what the camera tells about itself when it accepts us
+
 	audioCodecID    byte
 	audioSampleRate uint32
 	audioChannels   uint8
@@ -439,6 +441,10 @@ func (c *Client) doKAuth() error {
 		if jsonBytes, err := json.MarshalIndent(authResp, "", "  "); err == nil {
 			fmt.Fprintf(os.Stderr, "[Wyze] K10003 response:\n%s\n", jsonBytes)
 		}
+	}
+
+	if authResp != nil {
+		c.info = authResp.CameraInfo
 	}
 
 	// Extract audio capability from cameraInfo

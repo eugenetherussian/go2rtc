@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -34,6 +35,7 @@ func TestCamerasFromDevicesBaseStation(t *testing.T) {
 	require.Equal(t, "AABBCCDDEE00", outdoor.ParentMAC)
 	require.Equal(t, "baseENR012345678", outdoor.ParentENR)
 	require.Equal(t, "camENR0123456789", outdoor.ENR)
+	require.Contains(t, string(outdoor.Raw), `"main_device_dtls":1`)
 
 	v3 := cameras[1]
 	require.Equal(t, "192.168.1.30", v3.IP)
@@ -103,4 +105,25 @@ func TestEmptyAnswer(t *testing.T) {
 		require.ErrorIs(t, err, ErrNoAnswer)
 		require.ErrorContains(t, err, "HTTP 200")
 	}
+}
+
+func TestProperties(t *testing.T) {
+	c := NewCloudFromTokens(Tokens{Access: "a"})
+	answer := `{"code":"1","data":{"property_list":[{"pid":"P1013","value":"78","ts":1000},{"pid":"P8","value":100,"ts":"2000"},{"pid":"P3","value":null}]}}`
+	c.client.Transport = roundTrip(func(path string, body map[string]any) string {
+		require.Equal(t, "/app/v2/device/get_property_list", path)
+		require.Equal(t, "AA", body["device_mac"])
+		require.Equal(t, "WVOD1", body["device_model"])
+		return answer
+	})
+	list, err := c.Properties("AA", "WVOD1")
+	require.NoError(t, err)
+	require.Equal(t, []Property{{"P1013", "78", time.UnixMilli(1000)}, {"P8", "100", time.UnixMilli(2000)}, {ID: "P3", Value: "null"}}, list)
+
+	answer = `{"code":"2001","msg":"AccessTokenError"}`
+	_, err = c.Properties("AA", "WVOD1")
+	require.ErrorIs(t, err, ErrTokenRejected)
+	answer = ""
+	_, err = c.Properties("AA", "WVOD1")
+	require.ErrorIs(t, err, ErrNoAnswer)
 }

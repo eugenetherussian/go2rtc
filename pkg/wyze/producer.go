@@ -133,6 +133,10 @@ func (p *Producer) Bitrate() int {
 	return int(p.bitrate.Load())
 }
 
+// CameraInfo is what the camera told about itself when it accepted the connection,
+// such as its Wi-Fi signal. It may be nil, and must not be changed.
+func (p *Producer) CameraInfo() map[string]any { return p.client.info }
+
 // Resending tells whether the camera resends lost media packets.
 func (p *Producer) Resending() bool {
 	return p.client.Resending()
