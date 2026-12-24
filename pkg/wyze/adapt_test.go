@@ -129,3 +129,68 @@ func TestFixedBitrate(t *testing.T) {
 		}
 	}
 }
+
+func TestAdapterFallsBackTo360P(t *testing.T) {
+	c := &Client{adapt: adapter{fallback: true}}
+	a := &c.adapt
+	a.start(len(hdBitrates) - 1)
+	now := time.Unix(0, 0)
+	s := tutk.Stats{}
+	step := func(missing int) bool { // of 100 packets
+		now = now.Add(adaptWindow)
+		s.Packets += 100 - missing
+		s.Missing += missing
+		if missing > 0 {
+			s.Broken++
+		}
+		return a.check(now, s)
+	}
+	fall := func() {
+		t.Helper()
+		if step(50) || !step(50) || !a.small() {
+			t.Fatal("360p must come after two bad windows, level", a.level)
+		}
+	}
+	a.check(now, s)
+
+	step(50)
+	step(5) // a little loss in between starts over
+	if step(50) || a.small() {
+		t.Fatal("fell back after bad windows that weren't in a row")
+	}
+	step(5)
+	fall()
+	if size, bitrate := c.resolution(0); size != FrameSize360P || bitrate != BitrateSD {
+		t.Fatalf("size %d, bitrate %d", size, bitrate)
+	}
+	if step(90) || !a.small() {
+		t.Fatal("there is nothing below 360p")
+	}
+
+	// Each time HD fails again soon, it takes longer until the next try.
+	for _, wait := range []time.Duration{smallWait, 2 * smallWait, 4 * smallWait, smallWaitMax, smallWaitMax} {
+		for i := time.Duration(1); i < wait/adaptWindow; i++ {
+			if step(1) {
+				t.Fatalf("back to HD after %s, want %s", i*adaptWindow, wait)
+			}
+		}
+		if !step(1) || a.small() || a.bitrate() != 60 {
+			t.Fatalf("no HD at the lowest bitrate after %s", wait)
+		}
+		fall()
+	}
+
+	// Without the option, and with a fixed bitrate, the size never changes.
+	for _, other := range []adapter{{}, {fixed: 60, fallback: true}} {
+		other.start(9)
+		s, now := tutk.Stats{}, time.Unix(0, 0)
+		for i := 0; i < 5; i++ {
+			other.check(now, s)
+			now = now.Add(adaptWindow)
+			s.Missing, s.Broken = s.Missing+100, s.Broken+1
+		}
+		if other.small() || other.bitrate() != 60 {
+			t.Fatal("fell back without being asked to")
+		}
+	}
+}

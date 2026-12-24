@@ -35,6 +35,7 @@ type Producer struct {
 	bitrate  atomic.Int32               // what the camera was last asked for
 	change   atomic.Pointer[url.Values] // a new quality, applied with the next picture
 	floating atomic.Bool                // the bitrate follows what the link can carry
+	small    atomic.Bool                // 360p was asked for, because the link can't carry more
 
 	// OnSound is called when the first sound of the connection comes, if it
 	// has no track: the camera wasn't heard before, or it changed its format.
@@ -52,14 +53,16 @@ const askAgain = time.Second
 
 // recover asks for a full picture if one was lost since the last check. While
 // the link loses many packets or the video comes late, it also asks for a lower
-// bitrate, and for a higher one again once neither happens.
+// bitrate or 360p, and for more again once neither happens.
 func (p *Producer) recover(keyframe bool) {
 	stats := p.client.conn.Stats()
 	now := time.Now()
 	if query := p.change.Swap(nil); query != nil {
 		p.quality = parseQuality(*query)
-		p.client.adapt = adapter{fixed: parseBitrate(*query)}
+		p.client.adapt = adapter{fixed: parseBitrate(*query), fallback: parseFallback(*query)}
+		p.client.adapt.start(0)
 		p.floating.Store(p.client.adapt.fixed == 0 && p.quality != FrameSize360P)
+		p.small.Store(false)
 		p.broken, p.asked = stats.Broken, now
 		p.client.AskResolution(p.quality)
 		_, bitrate := p.client.resolution(p.quality)
@@ -70,6 +73,7 @@ func (p *Producer) recover(keyframe bool) {
 	p.broken = stats.Broken
 	if p.quality != FrameSize360P && p.client.adapt.check(now, stats) {
 		lastLevels.Store(p.client.uid+p.client.mac, p.client.adapt.level)
+		p.small.Store(p.client.adapt.small())
 		p.asked = now
 		p.client.AskResolution(p.quality) // also starts over with a full picture
 		_, bitrate := p.client.resolution(p.quality)
@@ -83,7 +87,7 @@ func (p *Producer) recover(keyframe bool) {
 }
 
 // SetQuality changes the quality while the video is running. It takes the same
-// parameters as the URL: subtype and bitrate.
+// parameters as the URL: subtype, bitrate and fallback.
 func (p *Producer) SetQuality(query url.Values) {
 	p.change.Store(&query)
 }
@@ -106,6 +110,17 @@ func parseQuality(query url.Values) byte {
 func parseBitrate(query url.Values) uint16 {
 	bitrate, _ := strconv.ParseUint(query.Get("bitrate"), 10, 16)
 	return uint16(min(bitrate, uint64(BitrateMax)))
+}
+
+// parseFallback tells whether 360p may be used while the link can't carry HD at
+// the lowest bitrate. Not every model has it, so it must be asked for.
+func parseFallback(query url.Values) bool {
+	return query.Get("fallback") == "sd"
+}
+
+// Small tells whether 360p was asked for because the link can't carry more.
+func (p *Producer) Small() bool {
+	return p.small.Load()
 }
 
 // Floating tells whether the bitrate follows what the link can carry.
@@ -151,12 +166,17 @@ func NewProducer(rawURL string) (*Producer, error) {
 
 	quality := parseQuality(query)
 	client.adapt.fixed = parseBitrate(query)
-	if level, ok := lastLevels.Load(client.uid + client.mac); ok {
-		client.adapt.level = level.(int)
-	}
+	client.adapt.fallback = parseFallback(query)
+	level, _ := lastLevels.Load(client.uid + client.mac)
+	last, _ := level.(int)
+	client.adapt.start(last)
 
 	medias, held, err := probe(client, quality)
 	if err != nil {
+		// Pictures were lost, and no full one came: ask for less the next time.
+		if a := &client.adapt; quality != FrameSize360P && a.fixed == 0 && client.conn.Stats().Broken > 0 {
+			lastLevels.Store(client.uid+client.mac, min(a.level+1, a.lowest()))
+		}
 		_ = client.Close()
 		return nil, err
 	}
@@ -180,6 +200,7 @@ func NewProducer(rawURL string) (*Producer, error) {
 	_, bitrate := client.resolution(quality)
 	prod.bitrate.Store(int32(bitrate))
 	prod.floating.Store(client.adapt.fixed == 0 && quality != FrameSize360P)
+	prod.small.Store(client.adapt.small() && quality != FrameSize360P)
 
 	return prod, nil
 }
