@@ -60,6 +60,7 @@ wyze://[IP]?uid=[P2P_ID]&enr=[ENR]&mac=[MAC]&model=[MODEL]&subtype=[hd|sd]&dtls=
 | `parent_mac` | Base station MAC, for cameras behind a base station |
 | `parent_enr` | Base station ENR, for cameras behind a base station |
 | `resend`     | `false` turns off asking for lost packets again     |
+| `full`       | Code of the full size (0 = 1080p, 3 = 2K, 4 = Floodlight), or `find` to try them, for a model go2rtc doesn't know |
 
 ## Configuration
 

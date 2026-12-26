@@ -93,6 +93,9 @@ func apiDeviceList(w http.ResponseWriter, r *http.Request) {
 
 		var items []*api.Source
 		for _, cam := range cameras {
+			if cam.IP == "" {
+				continue // it uses another protocol (Gwell), or is offline
+			}
 			items = append(items, &api.Source{
 				Name: cam.Nickname,
 				Info: fmt.Sprintf("%s | %s | %s", cam.ProductModel, cam.MAC, cam.IP),
@@ -169,6 +172,9 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
 
 	var items []*api.Source
 	for _, cam := range cameras {
+		if cam.IP == "" {
+			continue // it uses another protocol (Gwell), or is offline
+		}
 		items = append(items, &api.Source{
 			Name: cam.Nickname,
 			Info: fmt.Sprintf("%s | %s | %s", cam.ProductModel, cam.MAC, cam.IP),

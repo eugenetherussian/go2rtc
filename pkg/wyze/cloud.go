@@ -354,10 +354,6 @@ func camerasFromDevices(devices []deviceInfo) []*Camera {
 			}
 		}
 
-		if cam.IP == "" {
-			continue // skip cameras without IP (gwell protocol)
-		}
-
 		cameras = append(cameras, cam)
 	}
 

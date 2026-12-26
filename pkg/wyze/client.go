@@ -68,6 +68,12 @@ type Client struct {
 	// packet loses a whole keyframe. Cameras that can't, ignore it.
 	resend bool
 
+	// full is the code of the full size, if the URL gives it or the finder found
+	// it. Otherwise it depends on the model.
+	full    uint8
+	hasFull bool
+	finder  *sizeFinder // URL full=find, until the size is found
+
 	// adapt picks the HD bitrate from how many packets the link loses, or 360p.
 	adapt adapter
 
@@ -119,6 +125,8 @@ func Dial(rawURL string) (*Client, error) {
 
 		resend: query.Get("resend") != "false",
 	}
+
+	c.setFull(query.Get("full"))
 
 	c.authKey = string(dtls.CalculateAuthKey(c.dtlsEnr(), c.dtlsMac()))
 
@@ -620,7 +628,20 @@ func (c *Client) useDoorbellResolution() bool {
 	return false
 }
 
+// setFull reads the URL's full: a size code, or "find" to try them.
+func (c *Client) setFull(s string) {
+	if s == "find" {
+		c.finder, c.hasFull = &sizeFinder{}, true
+		c.full = c.finder.size()
+	} else if n, err := strconv.ParseUint(s, 10, 8); err == nil {
+		c.full, c.hasFull = uint8(n), true
+	}
+}
+
 func (c *Client) hdFrameSize() uint8 {
+	if c.hasFull {
+		return c.full
+	}
 	if c.isFloodlight() {
 		return FrameSizeFloodlight
 	}

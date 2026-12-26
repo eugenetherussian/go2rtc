@@ -43,6 +43,11 @@ type Producer struct {
 	// sound to, or nil. Set it before Start.
 	OnSound func(codec *core.Codec) func(packet *core.Packet)
 
+	// OnFullSize is called once if the URL has full=find, with the code of the
+	// camera's full size and the picture it gives. If no code gave more than 360p,
+	// that is the size of the picture. It must not block. Set it before Start.
+	OnFullSize func(code uint8, width, height int)
+
 	sound   *core.Codec        // of the first sound, nil until it came
 	soundID byte               // its TUTK codec
 	hear    func(*core.Packet) // from OnSound, for sound without a track
@@ -67,6 +72,7 @@ func (p *Producer) recover(keyframe bool) {
 		p.client.AskResolution(p.quality)
 		_, bitrate := p.client.resolution(p.quality)
 		p.bitrate.Store(int32(bitrate))
+		p.restartFinder(now)
 		return
 	}
 	lost := stats.Broken > p.broken
@@ -78,11 +84,18 @@ func (p *Producer) recover(keyframe bool) {
 		p.client.AskResolution(p.quality) // also starts over with a full picture
 		_, bitrate := p.client.resolution(p.quality)
 		p.bitrate.Store(int32(bitrate))
+		p.restartFinder(now)
 		return
 	}
 	if lost && !keyframe && now.Sub(p.asked) >= askAgain {
 		p.asked = now
 		p.client.AskResolution(p.quality)
+	}
+}
+
+func (p *Producer) restartFinder(now time.Time) {
+	if f := p.client.finder; f != nil {
+		f.restart(now)
 	}
 }
 
@@ -201,6 +214,7 @@ func NewProducer(rawURL string) (*Producer, error) {
 		held:    held,
 		broken:  client.conn.Stats().Broken, // lost while probing: already asked for
 	}
+	prod.restartFinder(time.Now())
 	_, bitrate := client.resolution(quality)
 	prod.bitrate.Store(int32(bitrate))
 	prod.floating.Store(client.adapt.fixed == 0 && quality != FrameSize360P)
@@ -229,6 +243,7 @@ func (p *Producer) Start() error {
 		switch codecID := pkt.Codec; codecID {
 		case tutk.CodecH264:
 			p.recover(pkt.IsKeyframe)
+			p.findSize(pkt)
 			name = core.CodecH264
 			pkt2 = &core.Packet{
 				Header:  rtp.Header{SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},
@@ -237,6 +252,7 @@ func (p *Producer) Start() error {
 
 		case tutk.CodecH265:
 			p.recover(pkt.IsKeyframe)
+			p.findSize(pkt)
 			name = core.CodecH265
 			pkt2 = &core.Packet{
 				Header:  rtp.Header{SequenceNumber: uint16(pkt.FrameNo), Timestamp: pkt.Timestamp},

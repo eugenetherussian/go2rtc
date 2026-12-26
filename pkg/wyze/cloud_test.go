@@ -58,7 +58,8 @@ func TestCamerasFromDevicesWithoutIP(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(data), &devices))
 
 	cameras := camerasFromDevices(devices)
-	require.Len(t, cameras, 1)
+	require.Len(t, cameras, 2)
+	require.Empty(t, cameras[1].IP) // listed, so that a client can say why it can't be used
 	require.Equal(t, "192.168.1.20", cameras[0].IP)
 	require.Equal(t, "baseENR012345678", cameras[0].ParentENR) // from the base station itself
 }
